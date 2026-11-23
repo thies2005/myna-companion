@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "myna-companion"
+version = "0.1.0"
+description = "Update-safe companion daemon and GTK4/Libadwaita app for Canonical Myna with double-tap AI rewrite, online Google Gemini STT/TTS, and local Parakeet fallback."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Thies Schülken" }]
+dependencies = [
+    "websockets>=14.0",
+    "httpx>=0.27",
+    "google-genai>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+myna-companion = "myna_companion.ui.app:main"
+myna-companiond = "myna_companion.daemon:main"
+myna-companionctl = "myna_companion.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src"]

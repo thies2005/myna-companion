@@ -1,0 +1,43 @@
+<svg width="256" height="256" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <g filter="url(#shadow0)">
+    <rect x="16" y="89" width="224" height="151" rx="40" fill="url(#kbdGrad)"/>
+  </g>
+  <rect x="37" y="112" width="30" height="30" rx="5" fill="white"/>
+  <rect x="37" y="188" width="30" height="30" rx="5" fill="white"/>
+  <rect x="75" y="112" width="30" height="30" rx="5" fill="white"/>
+  <rect x="75" y="188" width="106" height="30" rx="5" fill="white"/>
+  <rect x="52" y="150" width="30" height="30" rx="5" fill="white"/>
+  <rect x="113" y="112" width="30" height="30" rx="5" fill="white"/>
+  <rect x="90" y="150" width="30" height="30" rx="5" fill="white"/>
+  <rect x="151" y="112" width="30" height="30" rx="5" fill="white"/>
+  <rect x="128" y="150" width="30" height="30" rx="5" fill="white"/>
+  <rect x="189" y="112" width="30" height="30" rx="5" fill="white"/>
+  <rect x="189" y="188" width="30" height="30" rx="5" fill="white"/>
+  <rect x="166" y="150" width="30" height="30" rx="5" fill="white"/>
+
+  <g filter="url(#shadow1)">
+    <path d="M79.1885 146.912C72.6932 141.045 69.4455 138.112 67.7228 134.235C66 130.357 66 125.981 66 117.228V55C66 36.1438 66 26.7157 71.8579 20.8579C77.7157 15 87.1438 15 106 15H150C168.856 15 178.284 15 184.142 20.8579C190 26.7157 190 36.1438 190 55V117.228C190 125.981 190 130.357 188.277 134.235C186.554 138.112 183.307 141.045 176.811 146.912L154.811 166.783C142.067 178.294 135.695 184.05 128 184.05C120.305 184.05 113.933 178.294 101.189 166.783L79.1885 146.912Z" fill="url(#pinGrad)"/>
+  </g>
+
+  <!-- Primary 4-point companion sparkle inside the speech pin -->
+  <path d="M128 48L135.8 75.2L163 83L135.8 90.8L128 118L120.2 90.8L93 83L120.2 75.2L128 48Z" fill="#F8F8F8"/>
+  <!-- Secondary accent sparkle -->
+  <path d="M161 42L164 51L173 54L164 57L161 66L158 57L149 54L158 51L161 42Z" fill="#FFF3EE" fill-opacity="0.92"/>
+
+  <defs>
+    <filter id="shadow0" x="10" y="85" width="236" height="165" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#000000" flood-opacity="0.18"/>
+    </filter>
+    <filter id="shadow1" x="60" y="11" width="136" height="182" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#000000" flood-opacity="0.22"/>
+    </filter>
+    <linearGradient id="kbdGrad" x1="128" y1="89" x2="128" y2="240" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#CDCDCD"/>
+      <stop offset="1" stop-color="#D9D9D9"/>
+    </linearGradient>
+    <linearGradient id="pinGrad" x1="66" y1="99" x2="190" y2="99" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E95420"/>
+      <stop offset="1" stop-color="#C463B1"/>
+    </linearGradient>
+  </defs>
+</svg>
