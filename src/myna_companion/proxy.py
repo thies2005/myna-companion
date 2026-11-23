@@ -9,8 +9,7 @@ import logging
 import os
 import socket
 import stat
-import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -23,19 +22,24 @@ from myna_companion.llm_rewrite import RewriteEngine
 from myna_companion.paths import PROXY_SOCKET_PATH
 from myna_companion.protocol import (
     DISPOSITION_COMMITTED,
+    INPUT_AUDIO_APPEND,
+    INPUT_AUDIO_COMMIT,
     PHASE_PREPARING,
     PHASE_TRANSCRIBING,
-    PROTOCOL_VERSION,
+    SESSION_UPDATE,
     SUPPORTED_PROTOCOL_VERSIONS,
-    TERMINAL_EVENTS,
+    Ie115Encoder,
     SessionConfig,
+    decode_ie115_audio_append,
     make_capabilities_frame,
     make_done,
     make_error,
     make_final,
     make_progress,
     make_session_created,
+    make_session_updated,
     parse_client_opening,
+    session_config_from_ie115,
     session_config_from_start,
 )
 from myna_companion.secrets import SERVICE_GOOGLE, SERVICE_OPENAI, get_secret
@@ -80,16 +84,16 @@ class ReplayableAudioStream:
         self._finished = False
         self._cond = asyncio.Condition()
 
+    @property
+    def total_bytes(self) -> int:
+        return self._total_bytes
+
     async def push(self, chunk: bytes) -> None:
         if not chunk:
             return
         async with self._cond:
-            if self._total_bytes + len(chunk) <= self._max_bytes:
-                self._chunks.append(chunk)
-                self._total_bytes += len(chunk)
-            else:
-                # Once buffer cap is reached, still append tail for active reader
-                self._chunks.append(chunk)
+            self._chunks.append(chunk)
+            self._total_bytes += len(chunk)
             self._cond.notify_all()
 
     async def finish(self) -> None:
@@ -196,7 +200,9 @@ class MynaBackendProxy:
         auto_mode = cfg.rewrite.mode == "auto"
         use_online, _ = self._should_use_online_stt(cfg)
 
-        streaming_adv: bool | None = False if auto_mode else True
+        streaming_adv: bool = False if auto_mode else (
+            cfg.stt.google_model == "gemini-3.5-transcribe-live" if use_online else True
+        )
         model_label = cfg.stt.google_model if use_online else "myna-parakeet"
 
         with contextlib.suppress(ConnectionClosed):
@@ -220,6 +226,10 @@ class MynaBackendProxy:
             await self._handle_capabilities(ws, cfg, auto_mode=auto_mode)
             return
 
+        if kind == SESSION_UPDATE and msg is not None:
+            await self._handle_ie115(ws, msg, cfg)
+            return
+
         if kind == "session.start" and msg is not None:
             session_cfg, client_ver = session_config_from_start(msg)
             if client_ver is not None and client_ver not in SUPPORTED_PROTOCOL_VERSIONS:
@@ -234,11 +244,12 @@ class MynaBackendProxy:
                     )
                     await ws.close()
                 return
-            await self._handle_session(ws, session_cfg, cfg)
+            await self._handle_internal(ws, session_cfg, cfg)
             return
 
+        log.warning("Closing connection: unexpected opening frame kind=%s", kind)
         with contextlib.suppress(ConnectionClosed):
-            await ws.close(1002, "expected capabilities.query or session.start")
+            await ws.close(1002, "expected capabilities.query, session.start, or session.update")
 
     async def _handle_capabilities(
         self,
@@ -260,7 +271,9 @@ class MynaBackendProxy:
         if caps is None:
             frame = make_capabilities_frame(
                 models=(cfg.stt.google_model if use_online else "myna-companion",),
-                streaming=False if auto_mode else (cfg.stt.google_model == "gemini-3.5-transcribe-live"),
+                streaming=False
+                if auto_mode
+                else (cfg.stt.google_model == "gemini-3.5-transcribe-live"),
                 runtime={"engine": "myna-companion", "local": local_name},
                 keywords=True,
             )
@@ -279,30 +292,12 @@ class MynaBackendProxy:
             await ws.send(json.dumps(frame))
             await ws.close()
 
-    async def _handle_session(
+    async def _handle_internal(
         self,
         ws: ServerConnection,
         session_cfg: SessionConfig,
         cfg: CompanionConfig,
     ) -> None:
-        auto_mode = cfg.rewrite.mode == "auto"
-        use_online, google_key = self._should_use_online_stt(cfg)
-        local_path, local_name = self.resolve_local_provider()
-
-        if not use_online and local_path is None:
-            with contextlib.suppress(ConnectionClosed):
-                await ws.send(
-                    json.dumps(
-                        make_error(
-                            "model_not_available",
-                            "Neither local Myna backend nor Google STT API key is available.",
-                        )
-                    )
-                )
-                await ws.close()
-            return
-
-        # Stream audio frames into a replayable buffer so online->local failover loses zero audio.
         audio_stream = ReplayableAudioStream()
         aborted = asyncio.Event()
 
@@ -325,16 +320,184 @@ class MynaBackendProxy:
                 aborted.set()
                 await audio_stream.finish()
 
+        async def emit_internal(event_frame: dict[str, Any]) -> None:
+            with contextlib.suppress(ConnectionClosed):
+                await ws.send(json.dumps(event_frame))
+
         reader_task = asyncio.create_task(ws_reader())
+        try:
+            await self._run_utterance(
+                dialect="internal",
+                session_cfg=session_cfg,
+                cfg=cfg,
+                audio_stream=audio_stream,
+                emit_event=emit_internal,
+                aborted=aborted,
+            )
+        finally:
+            if not reader_task.done():
+                reader_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await reader_task
+            with contextlib.suppress(Exception):
+                await ws.close()
+
+    async def _handle_ie115(
+        self,
+        ws: ServerConnection,
+        opening_msg: dict[str, Any],
+        cfg: CompanionConfig,
+    ) -> None:
+        session_cfg, req_model = session_config_from_ie115(opening_msg)
+        auto_mode = cfg.rewrite.mode == "auto"
+        use_online, _ = self._should_use_online_stt(cfg)
+        model_label = req_model or (cfg.stt.google_model if use_online else "myna-parakeet")
+
+        encoder = Ie115Encoder()
+        ws_send_lock = asyncio.Lock()
+
+        async def send_locked(build_frames: Callable[[], list[dict[str, Any]]]) -> None:
+            async with ws_send_lock:
+                frames = build_frames()
+                if not frames:
+                    return
+                with contextlib.suppress(ConnectionClosed):
+                    for frame in frames:
+                        await ws.send(json.dumps(frame))
+
+        await send_locked(
+            lambda: [
+                make_session_updated(
+                    session_cfg,
+                    model=model_label,
+                    streaming=False if auto_mode else None,
+                    keywords_supported=True,
+                )
+            ]
+        )
+
+        # Utterance 0 starts eagerly so status(ready) reaches myna-desktop before audio.
+        # Subsequent utterances on a persistent multi-commit connection are queued lazily.
+        utterance_queue: asyncio.Queue[tuple[ReplayableAudioStream, asyncio.Event] | None] = (
+            asyncio.Queue()
+        )
+        cur_stream: ReplayableAudioStream | None = ReplayableAudioStream()
+        cur_aborted: asyncio.Event | None = asyncio.Event()
+        await utterance_queue.put((cur_stream, cur_aborted))
+
+        async def ensure_stream() -> ReplayableAudioStream:
+            nonlocal cur_stream, cur_aborted
+            if cur_stream is None:
+                cur_stream = ReplayableAudioStream()
+                cur_aborted = asyncio.Event()
+                await utterance_queue.put((cur_stream, cur_aborted))
+            return cur_stream
+
+        async def ws_reader() -> None:
+            nonlocal cur_stream, cur_aborted
+            try:
+                async for frame in ws:
+                    if isinstance(frame, bytes):
+                        s = await ensure_stream()
+                        await s.push(frame)
+                        continue
+                    try:
+                        msg = json.loads(frame)
+                    except ValueError:
+                        continue
+                    mtype = msg.get("type")
+                    if mtype == INPUT_AUDIO_APPEND:
+                        s = await ensure_stream()
+                        await s.push(decode_ie115_audio_append(msg))
+                    elif mtype == INPUT_AUDIO_COMMIT:
+                        s = await ensure_stream()
+                        await send_locked(encoder.commit_frames)
+                        await s.finish()
+                        cur_stream = None
+                        cur_aborted = None
+                if cur_stream is not None and cur_aborted is not None:
+                    cur_aborted.set()
+                    await cur_stream.finish()
+            except ConnectionClosed:
+                if cur_stream is not None and cur_aborted is not None:
+                    cur_aborted.set()
+                    await cur_stream.finish()
+            finally:
+                await utterance_queue.put(None)
+
+        reader_task = asyncio.create_task(ws_reader())
+        try:
+            while True:
+                item = await utterance_queue.get()
+                if item is None:
+                    break
+                stream, aborted = item
+                encoder.begin_utterance()
+
+                async def emit_ie115(
+                    event_frame: dict[str, Any],
+                    *,
+                    _stream: ReplayableAudioStream = stream,
+                ) -> None:
+                    bps = max(1, session_cfg.audio_format.bytes_per_second)
+                    secs = round(_stream.total_bytes / bps, 3)
+                    await send_locked(
+                        lambda: encoder.encode_event(event_frame, audio_seconds=secs)
+                    )
+
+                await self._run_utterance(
+                    dialect="ie115",
+                    session_cfg=session_cfg,
+                    cfg=self._get_config(),
+                    audio_stream=stream,
+                    emit_event=emit_ie115,
+                    aborted=aborted,
+                )
+                if aborted.is_set():
+                    break
+        finally:
+            if not reader_task.done():
+                reader_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await reader_task
+            with contextlib.suppress(Exception):
+                await ws.close()
+
+    async def _run_utterance(
+        self,
+        *,
+        dialect: str,
+        session_cfg: SessionConfig,
+        cfg: CompanionConfig,
+        audio_stream: ReplayableAudioStream,
+        emit_event: Callable[[dict[str, Any]], Awaitable[None]],
+        aborted: asyncio.Event,
+    ) -> None:
+        auto_mode = cfg.rewrite.mode == "auto"
+        use_online, google_key = self._should_use_online_stt(cfg)
+        local_path, local_name = self.resolve_local_provider()
+
+        if not use_online and local_path is None:
+            await emit_event(
+                make_error(
+                    "model_not_available",
+                    "Neither local Myna backend nor Google STT API key is available.",
+                )
+            )
+            return
+
         committed_segments: list[str] = []
         done_text_box: list[str] = []
         error_box: list[dict[str, Any]] = []
         any_committed = False
         active_engine = cfg.stt.google_model if use_online else local_name
-
-        async def send_ws(event_frame: dict[str, Any]) -> None:
-            with contextlib.suppress(ConnectionClosed):
-                await ws.send(json.dumps(event_frame))
+        log.info(
+            "Starting %s session (engine=%s, rewrite_mode=%s, rate=%dHz)",
+            dialect,
+            active_engine,
+            cfg.rewrite.mode,
+            session_cfg.audio_format.sample_rate_hz,
+        )
 
         async def collect_or_forward(event_frame: dict[str, Any]) -> None:
             nonlocal any_committed
@@ -347,17 +510,17 @@ class MynaBackendProxy:
                     any_committed = True
                     committed_segments.append(txt)
                 if not auto_mode:
-                    await send_ws(event_frame)
+                    await emit_event(event_frame)
             elif ev == "transcription.done":
                 done_text_box.append(str(data.get("text") or ""))
                 if not auto_mode:
-                    await send_ws(event_frame)
+                    await emit_event(event_frame)
             elif ev == "transcription.error":
                 error_box.append(event_frame)
                 if not auto_mode:
-                    await send_ws(event_frame)
+                    await emit_event(event_frame)
             else:
-                await send_ws(event_frame)
+                await emit_event(event_frame)
 
         myna_settings = read_myna_settings() if cfg.rewrite.include_myna_vocabulary else None
         extra_vocab = myna_settings.vocabulary if myna_settings else ()
@@ -368,7 +531,7 @@ class MynaBackendProxy:
                 try:
                     while True:
                         await asyncio.sleep(1.5)
-                        await send_ws(make_progress(PHASE_TRANSCRIBING))
+                        await emit_event(make_progress(PHASE_TRANSCRIBING))
                 except asyncio.CancelledError:
                     pass
 
@@ -385,12 +548,16 @@ class MynaBackendProxy:
                         vocabulary=extra_vocab,
                     )
                     if error_box and not any_committed and cfg.stt.fallback_to_local and local_path:
-                        raise RuntimeError(str(error_box[-1].get("data", {}).get("message", "STT error")))
+                        raise RuntimeError(
+                            str(error_box[-1].get("data", {}).get("message", "STT error"))
+                        )
                 except Exception as exc:
                     if any_committed or not cfg.stt.fallback_to_local or local_path is None:
                         log.warning("Google STT failed (%s) and cannot fall back", exc)
                         if not error_box and not done_text_box:
-                            await send_ws(make_error("inference_failed", f"Google STT failed: {exc}"))
+                            await emit_event(
+                                make_error("inference_failed", f"Google STT failed: {exc}")
+                            )
                         return
                     log.warning("Google STT failed (%s); falling back to %s", exc, local_name)
                     self.last_fallback_reason = str(exc)
@@ -402,7 +569,7 @@ class MynaBackendProxy:
                             "Switched to Local Parakeet",
                             "Google STT unavailable — transcribing offline locally.",
                         )
-                    await send_ws(make_progress(PHASE_PREPARING, snippet="Offline fallback…"))
+                    await emit_event(make_progress(PHASE_PREPARING, snippet="Offline fallback…"))
                     await LocalMynaClient(local_path).run_session(
                         session_cfg,
                         audio_stream.chunks(),
@@ -417,20 +584,29 @@ class MynaBackendProxy:
                 )
 
             if aborted.is_set() and not committed_segments and not done_text_box:
+                log.info("Session aborted before transcript (%s)", dialect)
                 return
 
             raw_text = (
-                done_text_box[-1] if done_text_box and done_text_box[-1].strip() else " ".join(committed_segments)
+                done_text_box[-1]
+                if done_text_box and done_text_box[-1].strip()
+                else " ".join(committed_segments)
             ).strip()
 
             self.last_stt_engine = active_engine
+            log.info(
+                "Completed %s session (engine=%s, chars=%d)",
+                dialect,
+                active_engine,
+                len(raw_text),
+            )
 
             if auto_mode:
                 if error_box and not raw_text:
-                    await send_ws(error_box[-1])
+                    await emit_event(error_box[-1])
                     return
                 if not raw_text:
-                    await send_ws(make_done(""))
+                    await emit_event(make_done(""))
                     return
 
                 profile: RewriteProfile = cfg.active_profile()
@@ -440,7 +616,7 @@ class MynaBackendProxy:
                 llm_provider: str | None = None
                 llm_model: str | None = None
 
-                await send_ws(make_progress(PHASE_TRANSCRIBING, snippet="Rewriting…"))
+                await emit_event(make_progress(PHASE_TRANSCRIBING, snippet="Rewriting…"))
                 api_key = self._secret_lookup(
                     SERVICE_GOOGLE if cfg.llm.provider == "google" else SERVICE_OPENAI
                 )
@@ -467,8 +643,10 @@ class MynaBackendProxy:
                         await heartbeat_task
                     heartbeat_task = None
 
-                await send_ws(make_final(final_text, disposition=DISPOSITION_COMMITTED, segment_index=0))
-                await send_ws(make_done(final_text))
+                await emit_event(
+                    make_final(final_text, disposition=DISPOSITION_COMMITTED, segment_index=0)
+                )
+                await emit_event(make_done(final_text))
 
                 if cfg.history.enabled:
                     entry = self._history.add_entry(
@@ -498,9 +676,3 @@ class MynaBackendProxy:
                 heartbeat_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await heartbeat_task
-            if not reader_task.done():
-                reader_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await reader_task
-            with contextlib.suppress(Exception):
-                await ws.close()

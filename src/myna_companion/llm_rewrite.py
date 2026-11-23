@@ -115,7 +115,10 @@ class RewriteEngine:
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(api_version="v1beta"),
+        )
         cfg = types.GenerateContentConfig(
             system_instruction=system_prompt,
             temperature=temperature,

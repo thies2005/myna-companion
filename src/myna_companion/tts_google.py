@@ -91,7 +91,10 @@ class GoogleTtsEngine:
         if not api_key.strip():
             raise ValueError("Google Gemini API key is not configured")
 
-        client = genai.Client(api_key=api_key.strip())
+        client = genai.Client(
+            api_key=api_key.strip(),
+            http_options=types.HttpOptions(api_version="v1beta"),
+        )
         prompt = (
             f"{tts_cfg.style_instruction.strip()}: {cleaned}"
             if tts_cfg.style_instruction.strip()

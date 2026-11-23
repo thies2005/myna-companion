@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import contextlib
 import json
 import tempfile
@@ -230,3 +232,157 @@ async def test_proxy_online_stt_failover_replays_all_pcm(tmp_path: Path, monkeyp
     assert dones == ["uh hello parakeet"]
     assert len(notices) == 1
     assert "fallback" in proxy.last_stt_engine
+
+
+async def _drive_ie115_client(
+    proxy_sock: Path,
+    pcm_chunks: list[bytes],
+    *,
+    use_base64: bool = False,
+) -> list[dict]:
+    async with asyncio.timeout(10.0):
+        ws = await unix_connect(str(proxy_sock), ping_interval=None)
+        frames: list[dict] = []
+        try:
+            greeting = json.loads(await ws.recv())
+            assert greeting["type"] == "session.created"
+
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "session.update",
+                        "session": {
+                            "type": "transcription",
+                            "audio": {
+                                "input": {
+                                    "format": {"type": "audio/pcm", "rate": 16000},
+                                    "transcription": {"keywords": ["Parakeet"]},
+                                }
+                            },
+                        },
+                    }
+                )
+            )
+            updated = json.loads(await ws.recv())
+            assert updated["type"] == "session.updated"
+
+            # Wait for status=ready just like myna-desktop does
+            while True:
+                msg = json.loads(await ws.recv())
+                frames.append(msg)
+                if msg.get("type") == "status" and msg.get("state") == "ready":
+                    break
+
+            for chunk in pcm_chunks:
+                if use_base64:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "input_audio_buffer.append",
+                                "audio": base64.b64encode(chunk).decode("ascii"),
+                            }
+                        )
+                    )
+                else:
+                    await ws.send(chunk)
+
+            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+
+            async for raw in ws:
+                msg = json.loads(raw)
+                frames.append(msg)
+                if msg.get("type") in (
+                    "conversation.item.input_audio_transcription.completed",
+                    "error",
+                ):
+                    break
+        finally:
+            await ws.close()
+        return frames
+
+
+async def test_proxy_ie115_passthrough_and_failover(tmp_path: Path, monkeypatch):
+    seen_pcm = bytearray()
+    cfg = CompanionConfig()
+    cfg.stt.online_enabled = True
+    cfg.stt.fallback_to_local = True
+    cfg.rewrite.mode = "double_tap"
+
+    class _FailingGoogleStt:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        async def run_session(self, _cfg, audio_iter, emit, **_kw):
+            await emit(make_progress("ready"))
+            async for _chunk in audio_iter:
+                raise ConnectionError("offline")
+
+    monkeypatch.setattr("myna_companion.proxy.GoogleGeminiStt", _FailingGoogleStt)
+
+    history = HistoryStore(tmp_path / "history.db")
+    with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as sdir:
+        upstream_sock = Path(sdir) / "up.sock"
+        proxy_sock = Path(sdir) / "prx.sock"
+        proxy = MynaBackendProxy(
+            get_config=lambda: cfg,
+            history=history,
+            local_socket_override=upstream_sock,
+            secret_lookup=lambda _s: "fake-key",
+        )
+
+        c1 = b"\x11\x22" * 80
+        c2 = b"\x33\x44" * 80
+        async with _mock_local_parakeet(upstream_sock, seen_pcm):
+            async with proxy.serve(proxy_sock, use_systemd_fd=False):
+                frames = await _drive_ie115_client(proxy_sock, [c1, c2])
+
+    assert bytes(seen_pcm) == c1 + c2
+    completed = [
+        f for f in frames if f.get("type") == "conversation.item.input_audio_transcription.completed"
+    ]
+    deltas = [
+        f for f in frames if f.get("type") == "conversation.item.input_audio_transcription.delta"
+    ]
+    assert len(completed) == 1
+    assert completed[0]["transcript"] == "uh hello parakeet"
+    assert deltas[-1]["delta"] == "uh hello parakeet"
+    assert history.get_latest().raw_text == "uh hello parakeet"
+
+
+async def test_proxy_ie115_auto_rewrite_base64(tmp_path: Path):
+    seen_pcm = bytearray()
+    cfg = CompanionConfig()
+    cfg.stt.online_enabled = False
+    cfg.rewrite.mode = "auto"
+
+    history = HistoryStore(tmp_path / "history.db")
+    fake_llm = _FakeRewriteEngine("Hello Parakeet cleanly.")
+    with tempfile.TemporaryDirectory(prefix="mc-", dir="/tmp") as sdir:
+        upstream_sock = Path(sdir) / "up.sock"
+        proxy_sock = Path(sdir) / "prx.sock"
+        proxy = MynaBackendProxy(
+            get_config=lambda: cfg,
+            history=history,
+            rewrite_engine=fake_llm,  # type: ignore[arg-type]
+            local_socket_override=upstream_sock,
+            secret_lookup=lambda _s: "fake-key",
+        )
+
+        c1 = b"\x55\x66" * 64
+        async with _mock_local_parakeet(upstream_sock, seen_pcm):
+            async with proxy.serve(proxy_sock, use_systemd_fd=False):
+                frames = await _drive_ie115_client(proxy_sock, [c1], use_base64=True)
+
+    assert bytes(seen_pcm) == c1
+    deltas = [
+        f for f in frames if f.get("type") == "conversation.item.input_audio_transcription.delta"
+    ]
+    completed = [
+        f for f in frames if f.get("type") == "conversation.item.input_audio_transcription.completed"
+    ]
+    assert [d["delta"] for d in deltas] == ["Hello Parakeet cleanly."]
+    assert completed[0]["transcript"] == "Hello Parakeet cleanly."
+    latest = history.get_latest()
+    assert latest is not None
+    assert latest.raw_text == "uh hello parakeet"
+    assert latest.rewritten_text == "Hello Parakeet cleanly."

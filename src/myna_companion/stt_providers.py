@@ -20,6 +20,7 @@ from myna_companion.config import SttConfig
 from myna_companion.paths import SNAP_PROVIDER_GLOB_BASE
 from myna_companion.protocol import (
     DISPOSITION_COMMITTED,
+    DISPOSITION_UNSTABLE,
     PHASE_PREPARING,
     PHASE_READY,
     PHASE_TRANSCRIBING,
@@ -36,6 +37,16 @@ from myna_companion.protocol import (
 log = logging.getLogger(__name__)
 
 EmitFn = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+def _make_gemini_client(api_key: str) -> Any:
+    from google import genai
+    from google.genai import types
+
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(api_version="v1beta"),
+    )
 
 
 def pcm_to_wav_bytes(pcm_bytes: bytes, fmt: AudioFormat) -> bytes:
@@ -147,7 +158,6 @@ class LocalMynaClient:
             async def feed_audio() -> None:
                 try:
                     if pre_buffered:
-                        # Replay buffered PCM in 16KB chunks to respect bounded server ingress.
                         step = 16_384
                         for offset in range(0, len(pre_buffered), step):
                             await ws.send(pre_buffered[offset : offset + step])
@@ -185,7 +195,7 @@ class LocalMynaClient:
 
 
 class GoogleGeminiStt:
-    """Google Gemini 3.5 Transcribe STT client (live WebSocket and batch modes)."""
+    """Google Gemini 3.5 Transcribe STT client (live WebSocket and batch modes on v1beta)."""
 
     def __init__(self, api_key: str, stt_cfg: SttConfig) -> None:
         self._api_key = api_key
@@ -204,6 +214,40 @@ class GoogleGeminiStt:
                     break
         return merged
 
+    def _build_atc(self, config: SessionConfig, extra_vocab: tuple[str, ...]) -> Any:
+        from google.genai import types
+
+        vocab = self._build_vocabulary(config, extra_vocab)
+        mode = (
+            types.AudioTranscriptionConfigMode.SMART
+            if self._cfg.smart_cleanup
+            else types.AudioTranscriptionConfigMode.VERBATIM
+        )
+        atc_kwargs: dict[str, Any] = {"mode": mode}
+        if vocab:
+            atc_kwargs["custom_vocabulary"] = vocab
+        if config.language:
+            atc_kwargs["language_hints"] = types.LanguageHints(language_codes=[config.language])
+        else:
+            atc_kwargs["language_auto"] = types.LanguageAuto()
+        return types.AudioTranscriptionConfig(**atc_kwargs)
+
+    @staticmethod
+    def _extract_batch_text(response: Any) -> str:
+        candidates = getattr(response, "candidates", None) or []
+        parts_text: list[str] = []
+        for cand in candidates:
+            content = getattr(cand, "content", None)
+            for part in getattr(content, "parts", None) or []:
+                at = getattr(part, "audio_transcription", None)
+                if at and getattr(at, "text", None):
+                    parts_text.append(str(at.text))
+                elif getattr(part, "text", None):
+                    parts_text.append(str(part.text))
+        if parts_text:
+            return " ".join(p.strip() for p in parts_text if p.strip()).strip()
+        return str(getattr(response, "text", None) or "").strip()
+
     async def run_session(
         self,
         config: SessionConfig,
@@ -213,11 +257,6 @@ class GoogleGeminiStt:
         vocabulary: tuple[str, ...] = (),
         pcm_sink: bytearray | None = None,
     ) -> None:
-        """Stream or transcribe audio via Google Gemini STT.
-
-        Appends every read PCM chunk into `pcm_sink` before sending so callers can
-        fail over transparently to local Parakeet if an error happens before commit.
-        """
         if self._cfg.google_model == "gemini-3.5-transcribe-live":
             await self._run_live(config, audio_iter, emit, vocabulary=vocabulary, pcm_sink=pcm_sink)
         else:
@@ -232,7 +271,6 @@ class GoogleGeminiStt:
         vocabulary: tuple[str, ...],
         pcm_sink: bytearray | None,
     ) -> None:
-        from google import genai
         from google.genai import types
 
         await emit(make_progress(PHASE_READY))
@@ -251,50 +289,20 @@ class GoogleGeminiStt:
         await emit(make_progress(PHASE_TRANSCRIBING, snippet="Transcribing…"))
 
         wav_bytes = pcm_to_wav_bytes(bytes(pcm_buf), config.audio_format)
-        vocab = self._build_vocabulary(config, vocabulary)
-
-        prompt_parts = [
-            "Transcribe the speech in this audio accurately. Output ONLY the transcript text."
-        ]
-        if self._cfg.smart_cleanup:
-            prompt_parts.append(
-                "Remove filler words (um, uh, ah) and apply clean punctuation and capitalization."
-            )
-        if config.language:
-            prompt_parts.append(f"Primary language hint: {config.language}.")
-        if vocab:
-            prompt_parts.append(f"Custom vocabulary/names: {', '.join(vocab[:100])}.")
-
-        client = genai.Client(api_key=self._api_key)
-        gen_cfg = types.GenerateContentConfig(temperature=0.0)
-        if hasattr(types, "AudioTranscriptionConfig"):
-            mode = (
-                types.AudioTranscriptionConfigMode.SMART
-                if self._cfg.smart_cleanup
-                else types.AudioTranscriptionConfigMode.VERBATIM
-            )
-            atc_kwargs: dict[str, Any] = {"mode": mode}
-            if vocab:
-                atc_kwargs["custom_vocabulary"] = vocab
-            if config.language:
-                atc_kwargs["language_hints"] = types.LanguageHints(
-                    language_codes=[config.language]
-                )
-            else:
-                atc_kwargs["language_auto"] = types.LanguageAuto()
-            gen_cfg.audio_transcription_config = types.AudioTranscriptionConfig(**atc_kwargs)
+        client = _make_gemini_client(self._api_key)
+        gen_cfg = types.GenerateContentConfig(
+            temperature=0.0,
+            audio_transcription_config=self._build_atc(config, vocabulary),
+        )
 
         async with asyncio.timeout(self._cfg.timeout_s):
             response = await client.aio.models.generate_content(
                 model="gemini-3.5-transcribe",
-                contents=[
-                    types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                    " ".join(prompt_parts),
-                ],
+                contents=[types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")],
                 config=gen_cfg,
             )
 
-        text = (response.text or "").strip()
+        text = self._extract_batch_text(response)
         if not text:
             await emit(make_done(""))
             return
@@ -310,33 +318,20 @@ class GoogleGeminiStt:
         vocabulary: tuple[str, ...],
         pcm_sink: bytearray | None,
     ) -> None:
-        from google import genai
         from google.genai import types
 
         await emit(make_progress(PHASE_PREPARING))
 
-        vocab = self._build_vocabulary(config, vocabulary)
-        mode = (
-            types.AudioTranscriptionConfigMode.SMART
-            if self._cfg.smart_cleanup
-            else types.AudioTranscriptionConfigMode.VERBATIM
-        )
-        atc_kwargs: dict[str, Any] = {"mode": mode}
-        if vocab:
-            atc_kwargs["custom_vocabulary"] = vocab
-        if config.language:
-            atc_kwargs["language_hints"] = types.LanguageHints(language_codes=[config.language])
-        else:
-            atc_kwargs["language_auto"] = types.LanguageAuto()
-
         live_cfg = types.LiveConnectConfig(
             response_modalities=["TEXT"],
-            input_audio_transcription=types.AudioTranscriptionConfig(**atc_kwargs),
+            input_audio_transcription=self._build_atc(config, vocabulary),
         )
 
-        client = genai.Client(api_key=self._api_key)
+        client = _make_gemini_client(self._api_key)
         committed_segments: list[str] = []
+        last_interim = ""
         seg_idx = 0
+        audio_ended = asyncio.Event()
         done_event = asyncio.Event()
 
         async with asyncio.timeout(self._cfg.timeout_s + 300.0):
@@ -347,7 +342,7 @@ class GoogleGeminiStt:
                 await emit(make_progress(PHASE_READY))
 
                 async def receive_loop() -> None:
-                    nonlocal seg_idx
+                    nonlocal seg_idx, last_interim
                     try:
                         async for message in session.receive():
                             sc = getattr(message, "server_content", None)
@@ -355,17 +350,27 @@ class GoogleGeminiStt:
                                 continue
                             interim = getattr(sc, "interim_input_transcription", None)
                             if interim and getattr(interim, "text", None):
-                                await emit(
-                                    make_progress(
-                                        PHASE_TRANSCRIBING,
-                                        snippet=str(interim.text).strip(),
+                                itxt = str(interim.text).strip()
+                                if itxt:
+                                    last_interim = itxt
+                                    await emit(
+                                        make_final(
+                                            itxt,
+                                            disposition=DISPOSITION_UNSTABLE,
+                                        )
                                     )
-                                )
+                                    await emit(
+                                        make_progress(
+                                            PHASE_TRANSCRIBING,
+                                            snippet=itxt,
+                                        )
+                                    )
                             final = getattr(sc, "input_transcription", None)
                             if final and getattr(final, "text", None):
                                 txt = str(final.text).strip()
                                 if txt:
                                     committed_segments.append(txt)
+                                    last_interim = ""
                                     await emit(
                                         make_final(
                                             txt,
@@ -374,8 +379,12 @@ class GoogleGeminiStt:
                                         )
                                     )
                                     seg_idx += 1
-                            if getattr(sc, "turn_complete", False):
+                            if audio_ended.is_set() and (
+                                getattr(sc, "generation_complete", False)
+                                or getattr(sc, "turn_complete", False)
+                            ):
                                 done_event.set()
+                                return
                     finally:
                         done_event.set()
 
@@ -391,6 +400,7 @@ class GoogleGeminiStt:
                             audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={rate}")
                         )
 
+                    audio_ended.set()
                     await session.send_realtime_input(audio_stream_end=True)
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(done_event.wait(), timeout=2.5)
@@ -399,19 +409,28 @@ class GoogleGeminiStt:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await recv_task
 
+        if not committed_segments and last_interim:
+            committed_segments.append(last_interim)
+            await emit(
+                make_final(
+                    last_interim,
+                    disposition=DISPOSITION_COMMITTED,
+                    segment_index=seg_idx,
+                )
+            )
+
         full_text = " ".join(committed_segments).strip()
         await emit(make_done(full_text))
 
 
 async def test_google_stt_connection(api_key: str, model: str) -> tuple[bool, str]:
-    """Quick connectivity & credential check against Gemini API."""
+    """Quick connectivity & credential check against Gemini v1beta STT API."""
     if not api_key.strip():
         return False, "Missing Google Gemini API key"
     try:
-        from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=api_key.strip())
+        client = _make_gemini_client(api_key.strip())
         if model == "gemini-3.5-transcribe-live":
             async with asyncio.timeout(8.0):
                 async with client.aio.live.connect(
@@ -422,7 +441,7 @@ async def test_google_stt_connection(api_key: str, model: str) -> tuple[bool, st
                     ),
                 ):
                     pass
-            return True, "Connected to gemini-3.5-transcribe-live"
+            return True, "Connected to gemini-3.5-transcribe-live (v1beta)"
         async with asyncio.timeout(8.0):
             info = await client.aio.models.get(model=model)
             return True, f"Model available: {getattr(info, 'name', model)}"

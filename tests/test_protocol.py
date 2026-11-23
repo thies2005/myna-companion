@@ -3,14 +3,24 @@
 import json
 
 from myna_companion.protocol import (
+    CONVERSATION_ITEM_CREATED,
+    INPUT_AUDIO_COMMITTED,
     PROTOCOL_VERSION,
+    SESSION_UPDATE,
+    STATUS_EVENT,
+    TRANSCRIPTION_COMPLETED,
+    TRANSCRIPTION_DELTA,
+    Ie115Encoder,
+    decode_ie115_audio_append,
     make_capabilities_frame,
     make_done,
     make_error,
     make_final,
     make_progress,
     make_session_created,
+    make_session_updated,
     parse_client_opening,
+    session_config_from_ie115,
     session_config_from_start,
 )
 
@@ -79,3 +89,66 @@ def test_parse_client_opening_and_session_start():
 
     assert parse_client_opening(b"\x00\x01")[0] == "unknown"
     assert parse_client_opening("not-json")[0] == "unknown"
+
+
+def test_ie115_codec_and_encoder():
+    import base64
+
+    update_msg = {
+        "type": SESSION_UPDATE,
+        "session": {
+            "type": "transcription",
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": 16000},
+                    "transcription": {
+                        "language": "de",
+                        "keywords": ["Myna", "Parakeet"],
+                    },
+                }
+            },
+        },
+    }
+    kind, parsed = parse_client_opening(json.dumps(update_msg))
+    assert kind == SESSION_UPDATE
+    assert parsed is not None
+    cfg, req_model = session_config_from_ie115(parsed)
+    assert req_model is None
+    assert cfg.audio_format.sample_rate_hz == 16000
+    assert cfg.language == "de"
+    assert cfg.keywords == ("Myna", "Parakeet")
+
+    updated = make_session_updated(cfg, model="gemini-3.5-transcribe-live", streaming=True)
+    assert updated["type"] == "session.updated"
+    assert updated["session"]["streaming"] is True
+
+    raw_pcm = b"\x01\x02\x03\x04"
+    assert decode_ie115_audio_append({"audio": base64.b64encode(raw_pcm).decode()}) == raw_pcm
+
+    enc = Ie115Encoder()
+    enc.begin_utterance()
+    st_frames = enc.encode_event(make_progress("ready"))
+    assert st_frames == [{"type": STATUS_EVENT, "state": "ready", "event_id": st_frames[0]["event_id"]}]
+
+    # Pre-commit delta mints item and emits conversation.item.created before delta
+    delta_frames = enc.encode_event(make_final("Hallo", disposition="committed", segment_index=0))
+    assert len(delta_frames) == 2
+    assert delta_frames[0]["type"] == CONVERSATION_ITEM_CREATED
+    assert delta_frames[1]["type"] == TRANSCRIPTION_DELTA
+    assert delta_frames[1]["delta"] == "Hallo"
+    assert delta_frames[1]["disposition"] == "committed"
+    assert delta_frames[1]["segment_index"] == 0
+    item_id = delta_frames[1]["item_id"]
+
+    # Commit after pre-commit delta only emits input_audio_buffer.committed (no duplicate item.created)
+    c_frames = enc.commit_frames()
+    assert len(c_frames) == 1
+    assert c_frames[0]["type"] == INPUT_AUDIO_COMMITTED
+    assert c_frames[0]["item_id"] == item_id
+
+    done_frames = enc.encode_event(make_done("Hallo"), audio_seconds=1.25)
+    assert len(done_frames) == 1
+    assert done_frames[0]["type"] == TRANSCRIPTION_COMPLETED
+    assert done_frames[0]["transcript"] == "Hallo"
+    assert done_frames[0]["item_id"] == item_id
+    assert done_frames[0]["usage"] == {"type": "duration", "seconds": 1.25}
