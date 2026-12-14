@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import uuid
 from collections import deque
@@ -34,6 +35,11 @@ CONVERSATION_ITEM_CREATED = "conversation.item.created"
 TRANSCRIPTION_DELTA = "conversation.item.input_audio_transcription.delta"
 TRANSCRIPTION_COMPLETED = "conversation.item.input_audio_transcription.completed"
 ERROR_EVENT = "error"
+
+_MIN_SAMPLE_RATE_HZ = 8_000
+_MAX_SAMPLE_RATE_HZ = 192_000
+_VALID_CHANNELS = frozenset({1, 2})
+_VALID_SAMPLE_WIDTHS = frozenset({1, 2, 4})
 
 _PHASE_TO_STATE = {
     PHASE_PREPARING: "loading",
@@ -83,6 +89,49 @@ def new_event_id() -> str:
     return f"event_{uuid.uuid4().hex[:12]}"
 
 
+def _require_dict(val: Any, name: str) -> dict[str, Any]:
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    return val
+
+
+def _parse_int_field(val: Any, name: str, *, default: int) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool) or not isinstance(val, (int, float, str)):
+        raise ValueError(f"{name} must be an integer")
+    try:
+        return int(val)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+
+
+def _parse_keywords(val: Any) -> tuple[str, ...]:
+    if val is None:
+        return ()
+    if not isinstance(val, (list, tuple)):
+        raise ValueError("keywords must be a list of strings")
+    return tuple(str(k).strip() for k in val if str(k).strip())
+
+
+def _validate_audio_format(sample_rate_hz: int, channels: int, sample_width_bytes: int) -> AudioFormat:
+    if not (_MIN_SAMPLE_RATE_HZ <= sample_rate_hz <= _MAX_SAMPLE_RATE_HZ):
+        raise ValueError(
+            f"sample_rate_hz must be between {_MIN_SAMPLE_RATE_HZ} and {_MAX_SAMPLE_RATE_HZ}"
+        )
+    if channels not in _VALID_CHANNELS:
+        raise ValueError(f"channels must be one of {sorted(_VALID_CHANNELS)}")
+    if sample_width_bytes not in _VALID_SAMPLE_WIDTHS:
+        raise ValueError(f"sample_width_bytes must be one of {sorted(_VALID_SAMPLE_WIDTHS)}")
+    return AudioFormat(
+        sample_rate_hz=sample_rate_hz,
+        channels=channels,
+        sample_width_bytes=sample_width_bytes,
+    )
+
+
 def session_config_to_ie115(
     config: SessionConfig,
     *,
@@ -95,6 +144,8 @@ def session_config_to_ie115(
         transcription["model"] = model
     if config.language is not None:
         transcription["language"] = config.language
+    if config.output_language is not None:
+        transcription["output_language"] = config.output_language
     if config.prompt is not None:
         transcription["prompt"] = config.prompt
     if config.timestamp_granularity is not None:
@@ -259,20 +310,30 @@ def parse_client_opening(raw: str | bytes) -> tuple[str, dict[str, Any] | None]:
 
 
 def session_config_from_start(msg: dict[str, Any]) -> tuple[SessionConfig, str | None]:
-    raw_cfg = msg.get("config") or {}
-    fmt_raw = raw_cfg.get("audio_format") or {}
-    fmt = AudioFormat(
-        sample_rate_hz=int(fmt_raw.get("sample_rate_hz", 16_000)),
-        channels=int(fmt_raw.get("channels", 1)),
-        sample_width_bytes=int(fmt_raw.get("sample_width_bytes", 2)),
+    raw_cfg = _require_dict(msg.get("config"), "config")
+    fmt_raw = _require_dict(raw_cfg.get("audio_format"), "audio_format")
+    fmt = _validate_audio_format(
+        sample_rate_hz=_parse_int_field(fmt_raw.get("sample_rate_hz"), "sample_rate_hz", default=16_000),
+        channels=_parse_int_field(fmt_raw.get("channels"), "channels", default=1),
+        sample_width_bytes=_parse_int_field(
+            fmt_raw.get("sample_width_bytes"), "sample_width_bytes", default=2
+        ),
     )
-    kws = tuple(str(k).strip() for k in (raw_cfg.get("keywords") or ()) if str(k).strip())
+    kws = _parse_keywords(raw_cfg.get("keywords"))
     cfg = SessionConfig(
         audio_format=fmt,
-        language=raw_cfg.get("language"),
-        output_language=raw_cfg.get("output_language"),
-        prompt=raw_cfg.get("prompt"),
-        timestamp_granularity=raw_cfg.get("timestamp_granularity"),
+        language=raw_cfg.get("language") if isinstance(raw_cfg.get("language"), str) else None,
+        output_language=(
+            raw_cfg.get("output_language")
+            if isinstance(raw_cfg.get("output_language"), str)
+            else None
+        ),
+        prompt=raw_cfg.get("prompt") if isinstance(raw_cfg.get("prompt"), str) else None,
+        timestamp_granularity=(
+            raw_cfg.get("timestamp_granularity")
+            if isinstance(raw_cfg.get("timestamp_granularity"), str)
+            else None
+        ),
         keywords=kws,
     )
     ver = msg.get("protocol_version")
@@ -280,17 +341,31 @@ def session_config_from_start(msg: dict[str, Any]) -> tuple[SessionConfig, str |
 
 
 def session_config_from_ie115(msg: dict[str, Any]) -> tuple[SessionConfig, str | None]:
-    session = msg.get("session") or {}
-    audio_input = ((session.get("audio") or {}).get("input")) or {}
-    fmt = audio_input.get("format") or {}
-    transcription = audio_input.get("transcription") or {}
-    rate = int(fmt.get("rate", IE115_PCM_RATE))
-    kws = tuple(str(k).strip() for k in (transcription.get("keywords") or ()) if str(k).strip())
+    session = _require_dict(msg.get("session"), "session")
+    audio = _require_dict(session.get("audio"), "session.audio")
+    audio_input = _require_dict(audio.get("input"), "session.audio.input")
+    fmt_raw = _require_dict(audio_input.get("format"), "session.audio.input.format")
+    transcription = _require_dict(
+        audio_input.get("transcription"), "session.audio.input.transcription"
+    )
+    rate = _parse_int_field(fmt_raw.get("rate"), "rate", default=IE115_PCM_RATE)
+    fmt = _validate_audio_format(sample_rate_hz=rate, channels=1, sample_width_bytes=2)
+    kws = _parse_keywords(transcription.get("keywords"))
+    prompt_val = transcription.get("prompt") or session.get("prompt")
     cfg = SessionConfig(
-        audio_format=AudioFormat(sample_rate_hz=rate),
-        language=transcription.get("language"),
-        prompt=transcription.get("prompt") or session.get("prompt"),
-        timestamp_granularity=transcription.get("timestamp_granularity"),
+        audio_format=fmt,
+        language=transcription.get("language") if isinstance(transcription.get("language"), str) else None,
+        output_language=(
+            transcription.get("output_language")
+            if isinstance(transcription.get("output_language"), str)
+            else None
+        ),
+        prompt=prompt_val if isinstance(prompt_val, str) else None,
+        timestamp_granularity=(
+            transcription.get("timestamp_granularity")
+            if isinstance(transcription.get("timestamp_granularity"), str)
+            else None
+        ),
         keywords=kws,
     )
     req_model = transcription.get("model")
@@ -298,7 +373,15 @@ def session_config_from_ie115(msg: dict[str, Any]) -> tuple[SessionConfig, str |
 
 
 def decode_ie115_audio_append(msg: dict[str, Any]) -> bytes:
-    return base64.b64decode(msg.get("audio") or "")
+    raw_audio = msg.get("audio")
+    if raw_audio is None or raw_audio == "":
+        return b""
+    if not isinstance(raw_audio, str):
+        raise ValueError("audio field must be a base64-encoded string")
+    try:
+        return base64.b64decode(raw_audio, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 audio payload") from exc
 
 
 @dataclass(frozen=True)
@@ -352,6 +435,11 @@ class Ie115Encoder:
         return self._current.id
 
     def begin_utterance(self) -> None:
+        """Prepare encoder for a new utterance without discarding already-committed queued items."""
+        self._current = None
+
+    def end_utterance(self) -> None:
+        """Finalize the current utterance, discarding an unused queued item if no event bound it."""
         if self._current is None and self._queued:
             self._queued.popleft()
         self._current = None

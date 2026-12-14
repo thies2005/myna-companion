@@ -6,16 +6,25 @@ import os
 from pathlib import Path
 
 
+def _absolute_env_path(var_name: str, default: Path) -> Path:
+    raw = os.environ.get(var_name, "").strip()
+    if raw:
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            return candidate
+    return default
+
+
 def xdg_config_home() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return _absolute_env_path("XDG_CONFIG_HOME", Path.home() / ".config")
 
 
 def xdg_data_home() -> Path:
-    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return _absolute_env_path("XDG_DATA_HOME", Path.home() / ".local" / "share")
 
 
 def xdg_runtime_dir() -> Path:
-    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    return _absolute_env_path("XDG_RUNTIME_DIR", Path(f"/run/user/{os.getuid()}"))
 
 
 CONFIG_DIR = xdg_config_home() / "myna-companion"
