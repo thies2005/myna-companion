@@ -85,14 +85,24 @@ def _systemctl_user(*args: str, check: bool = True) -> subprocess.CompletedProce
 
 def _quote_desktop_exec(path: Path) -> str:
     raw = str(path)
-    if any(ch in raw for ch in (' ', '"', '\\', '$', '`')):
-        escaped = raw.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Executable path cannot contain control characters")
+    escaped_pct = raw.replace("%", "%%")
+    if any(ch in escaped_pct for ch in (' ', '"', '\\', '$', '`')):
+        escaped = (
+            escaped_pct.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+        )
         return f'"{escaped}"'
-    return raw
+    return escaped_pct
 
 
 def _quote_systemd_exec(path: Path) -> str:
     raw = str(path)
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Executable path cannot contain control characters")
     if any(ch in raw for ch in (' ', '"', '\\', '%')):
         escaped = raw.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
         return f'"{escaped}"'
@@ -312,7 +322,8 @@ def get_shortcut_status() -> ShortcutStatus | None:
     binding = kb.get_string("binding")
     state = _load_state()
     orig = str(state.get("original_shortcut_command") or "/snap/bin/myna.toggle")
-    trig = str(trigger_binary_path())
+    trig_raw = str(trigger_binary_path())
+    trig = shlex.quote(trig_raw) if any(ch in trig_raw for ch in (' ', '"', "'", '\\')) else trig_raw
     hooked = cmd == trig or "myna-companion-trigger" in cmd
     return ShortcutStatus(
         path=path,
@@ -328,7 +339,8 @@ def hook_gnome_shortcut() -> ShortcutStatus | None:
     status = get_shortcut_status()
     if status is None:
         return None
-    trig = str(trigger_binary_path())
+    trig_raw = str(trigger_binary_path())
+    trig = shlex.quote(trig_raw) if any(ch in trig_raw for ch in (' ', '"', "'", '\\')) else trig_raw
     if not status.hooked:
         state = _load_state()
         state["original_shortcut_path"] = status.path

@@ -138,6 +138,7 @@ class MainWindow(Adw.ApplicationWindow):
         if self._status_timer_id:
             GLib.source_remove(self._status_timer_id)
             self._status_timer_id = 0
+        self.history_page.cleanup()
         return False
 
     def _register_actions(self) -> None:

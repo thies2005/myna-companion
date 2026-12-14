@@ -131,8 +131,15 @@ class HistoryPage(Adw.PreferencesPage):
         self._limit = _PAGE_SIZE
         self._search_timer_id = GLib.timeout_add(200, self._debounced_refresh)
 
+    def cleanup(self) -> None:
+        if self._search_timer_id:
+            GLib.source_remove(self._search_timer_id)
+            self._search_timer_id = 0
+
     def _debounced_refresh(self) -> bool:
         self._search_timer_id = 0
+        if getattr(self._win, "_closed", False):
+            return False
         self.refresh()
         return False
 
@@ -141,6 +148,8 @@ class HistoryPage(Adw.PreferencesPage):
         self.refresh()
 
     def refresh(self) -> None:
+        if getattr(self._win, "_closed", False):
+            return
         self._refresh_gen += 1
         gen = self._refresh_gen
         query = self._search.get_text().strip()

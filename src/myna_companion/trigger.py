@@ -83,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
         if action == "status":
             print(json.dumps(resp, indent=2))
         return 0 if resp.get("ok") else 1
+    except TimeoutError:
+        return 1
     except OSError:
         if action == "trigger":
             _fallback_toggle()

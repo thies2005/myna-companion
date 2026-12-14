@@ -18,6 +18,7 @@ from websockets.exceptions import ConnectionClosed
 
 from myna_companion.config import (
     STT_LIVE_MODEL,
+    STT_MODE_BATCH,
     STT_MODE_BOTH,
     STT_MODE_LIVE,
     CompanionConfig,
@@ -107,9 +108,11 @@ class ReplayableAudioStream:
         max_bytes: int = _MAX_FAILOVER_BUFFER_BYTES,
         *,
         retain_history: bool = True,
+        enforce_total_cap: bool = False,
     ) -> None:
         self._max_bytes = max_bytes
         self._retain_history = retain_history
+        self._enforce_total_cap = enforce_total_cap
         self._chunks: list[bytes] = []
         self._base_index = 0
         self._total_bytes = 0
@@ -132,7 +135,9 @@ class ReplayableAudioStream:
         async with self._cond:
             if self._finished:
                 return False
-            if self._buffered_bytes + len(chunk) > self._max_bytes:
+            if self._buffered_bytes + len(chunk) > self._max_bytes or (
+                self._enforce_total_cap and self._total_bytes + len(chunk) > self._max_bytes
+            ):
                 self._overflowed = True
                 self._finished = True
                 self._cond.notify_all()
@@ -215,9 +220,42 @@ class MynaBackendProxy:
             return False, ""
         return True, key
 
-    def _should_retain_audio(self, cfg: CompanionConfig) -> bool:
-        use_online, _ = self._should_use_online_stt(cfg)
-        return use_online and cfg.stt.fallback_to_local
+    async def _resolve_online_stt(self, cfg: CompanionConfig) -> tuple[bool, str]:
+        if not cfg.stt.online_enabled:
+            return False, ""
+        key = await asyncio.to_thread(self._secret_lookup, SERVICE_GOOGLE)
+        if not key:
+            return False, ""
+        return True, key
+
+    @staticmethod
+    def _needs_total_audio_cap(cfg: CompanionConfig, use_online: bool) -> bool:
+        return use_online and cfg.stt.mode in (STT_MODE_BATCH, STT_MODE_BOTH)
+
+    @staticmethod
+    async def _run_abortable(coro: Awaitable[None], aborted: asyncio.Event) -> bool:
+        if aborted.is_set():
+            if asyncio.iscoroutine(coro):
+                coro.close()
+            return False
+        work_task: asyncio.Task[None] = asyncio.create_task(coro)  # type: ignore[arg-type]
+        abort_task: asyncio.Task[bool] = asyncio.create_task(aborted.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {work_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if abort_task in done and not work_task.done():
+                work_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await work_task
+                return False
+            await work_task
+            return not aborted.is_set()
+        finally:
+            if not abort_task.done():
+                abort_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await abort_task
 
     @staticmethod
     def _stt_label(cfg: CompanionConfig, use_online: bool) -> str:
@@ -304,7 +342,7 @@ class MynaBackendProxy:
     async def _handle_connection_inner(self, ws: ServerConnection) -> None:
         cfg = self._get_config()
         auto_mode = cfg.rewrite.mode == "auto"
-        use_online, _ = self._should_use_online_stt(cfg)
+        use_online, _ = await self._resolve_online_stt(cfg)
 
         streaming_adv = self._streams_partials(cfg, use_online)
         model_label = self._stt_label(cfg, use_online)
@@ -376,7 +414,7 @@ class MynaBackendProxy:
         auto_mode: bool,
     ) -> None:
         local_path, local_name = self.resolve_local_provider()
-        use_online, _ = self._should_use_online_stt(cfg)
+        use_online, _ = await self._resolve_online_stt(cfg)
         streaming = self._streams_partials(cfg, use_online)
 
         caps: dict[str, Any] | None = None
@@ -414,7 +452,11 @@ class MynaBackendProxy:
         session_cfg: SessionConfig,
         cfg: CompanionConfig,
     ) -> None:
-        audio_stream = ReplayableAudioStream(retain_history=self._should_retain_audio(cfg))
+        use_online, google_key = await self._resolve_online_stt(cfg)
+        audio_stream = ReplayableAudioStream(
+            retain_history=use_online and cfg.stt.fallback_to_local,
+            enforce_total_cap=self._needs_total_audio_cap(cfg, use_online),
+        )
         aborted = asyncio.Event()
 
         async def ws_reader() -> None:
@@ -465,6 +507,8 @@ class MynaBackendProxy:
                 audio_stream=audio_stream,
                 emit_event=emit_internal,
                 aborted=aborted,
+                use_online=use_online,
+                google_key=google_key,
             )
         finally:
             if not reader_task.done():
@@ -481,7 +525,7 @@ class MynaBackendProxy:
         req_model: str | None,
         cfg: CompanionConfig,
     ) -> None:
-        use_online, _ = self._should_use_online_stt(cfg)
+        use_online, google_key = await self._resolve_online_stt(cfg)
         model_label = req_model or self._stt_label(cfg, use_online)
         active_session_cfg = session_cfg
 
@@ -510,27 +554,47 @@ class MynaBackendProxy:
 
         # Utterance 0 starts eagerly so status(ready) reaches myna-desktop before audio.
         # Subsequent utterances on a persistent multi-commit connection are queued lazily.
+        # Each queued utterance captures its own config + online-STT routing snapshot so a
+        # config reload cannot change a recording's privacy/failover policy after capture.
         utterance_queue: asyncio.Queue[
-            tuple[ReplayableAudioStream, asyncio.Event, SessionConfig] | None
+            tuple[
+                ReplayableAudioStream,
+                asyncio.Event,
+                list[SessionConfig],
+                CompanionConfig,
+                bool,
+                str,
+            ]
+            | None
         ] = asyncio.Queue(maxsize=_MAX_QUEUED_UTTERANCES)
         cur_stream: ReplayableAudioStream | None = ReplayableAudioStream(
-            retain_history=self._should_retain_audio(cfg)
+            retain_history=use_online and cfg.stt.fallback_to_local,
+            enforce_total_cap=self._needs_total_audio_cap(cfg, use_online),
         )
         cur_aborted: asyncio.Event | None = asyncio.Event()
-        await utterance_queue.put((cur_stream, cur_aborted, active_session_cfg))
+        cur_session_box: list[SessionConfig] | None = [active_session_cfg]
+        await utterance_queue.put(
+            (cur_stream, cur_aborted, cur_session_box, cfg, use_online, google_key)
+        )
 
         async def ensure_stream() -> ReplayableAudioStream:
-            nonlocal cur_stream, cur_aborted
+            nonlocal cur_stream, cur_aborted, cur_session_box
             if cur_stream is None:
+                utt_cfg = self._get_config()
+                utt_online, utt_key = await self._resolve_online_stt(utt_cfg)
                 cur_stream = ReplayableAudioStream(
-                    retain_history=self._should_retain_audio(self._get_config())
+                    retain_history=utt_online and utt_cfg.stt.fallback_to_local,
+                    enforce_total_cap=self._needs_total_audio_cap(utt_cfg, utt_online),
                 )
                 cur_aborted = asyncio.Event()
-                await utterance_queue.put((cur_stream, cur_aborted, active_session_cfg))
+                cur_session_box = [active_session_cfg]
+                await utterance_queue.put(
+                    (cur_stream, cur_aborted, cur_session_box, utt_cfg, utt_online, utt_key)
+                )
             return cur_stream
 
         async def ws_reader() -> None:
-            nonlocal cur_stream, cur_aborted, active_session_cfg, model_label
+            nonlocal cur_stream, cur_aborted, cur_session_box, active_session_cfg, model_label
             try:
                 async for frame in ws:
                     if isinstance(frame, bytes):
@@ -579,9 +643,12 @@ class MynaBackendProxy:
                         await s.finish()
                         cur_stream = None
                         cur_aborted = None
+                        cur_session_box = None
                     elif mtype == SESSION_UPDATE:
                         try:
-                            updated_cfg, updated_model = session_config_from_ie115(msg)
+                            updated_cfg, updated_model = session_config_from_ie115(
+                                msg, base=active_session_cfg
+                            )
                         except ValueError as exc:
                             err_msg = sanitize_error(exc)
                             await send_locked(
@@ -591,10 +658,16 @@ class MynaBackendProxy:
                             )
                             continue
                         active_session_cfg = updated_cfg
+                        if (
+                            cur_stream is not None
+                            and cur_stream.total_bytes == 0
+                            and cur_session_box is not None
+                        ):
+                            cur_session_box[0] = updated_cfg
                         if updated_model:
                             model_label = updated_model
                         cur_cfg = self._get_config()
-                        cur_online, _ = self._should_use_online_stt(cur_cfg)
+                        cur_online, _ = await self._resolve_online_stt(cur_cfg)
                         await send_locked(
                             lambda: [
                                 make_session_updated(
@@ -621,7 +694,7 @@ class MynaBackendProxy:
                 item = await utterance_queue.get()
                 if item is None:
                     break
-                stream, aborted, utt_session_cfg = item
+                stream, aborted, session_box, utt_cfg, utt_online, utt_key = item
                 async with ws_send_lock:
                     encoder.begin_utterance()
 
@@ -629,9 +702,9 @@ class MynaBackendProxy:
                     event_frame: dict[str, Any],
                     *,
                     _stream: ReplayableAudioStream = stream,
-                    _cfg: SessionConfig = utt_session_cfg,
+                    _box: list[SessionConfig] = session_box,
                 ) -> None:
-                    bps = max(1, _cfg.audio_format.bytes_per_second)
+                    bps = max(1, _box[0].audio_format.bytes_per_second)
                     secs = round(_stream.total_bytes / bps, 3)
                     await send_locked(
                         lambda: encoder.encode_event(event_frame, audio_seconds=secs)
@@ -640,11 +713,13 @@ class MynaBackendProxy:
                 try:
                     await self._run_utterance(
                         dialect="ie115",
-                        session_cfg=utt_session_cfg,
-                        cfg=self._get_config(),
+                        session_cfg=session_box[0],
+                        cfg=utt_cfg,
                         audio_stream=stream,
                         emit_event=emit_ie115,
                         aborted=aborted,
+                        use_online=utt_online,
+                        google_key=utt_key,
                     )
                 finally:
                     async with ws_send_lock:
@@ -668,9 +743,14 @@ class MynaBackendProxy:
         audio_stream: ReplayableAudioStream,
         emit_event: Callable[[dict[str, Any]], Awaitable[None]],
         aborted: asyncio.Event,
+        use_online: bool | None = None,
+        google_key: str | None = None,
     ) -> None:
+        if aborted.is_set():
+            return
         auto_mode = cfg.rewrite.mode == "auto"
-        use_online, google_key = self._should_use_online_stt(cfg)
+        if use_online is None or google_key is None:
+            use_online, google_key = await self._resolve_online_stt(cfg)
         local_path, local_name = self.resolve_local_provider()
 
         if not use_online and local_path is None:
@@ -746,12 +826,18 @@ class MynaBackendProxy:
             if use_online:
                 try:
                     stt = GoogleGeminiStt(google_key, cfg.stt)
-                    await stt.run_session(
-                        session_cfg,
-                        audio_stream.chunks(),
-                        collect_or_forward,
-                        vocabulary=extra_vocab,
+                    completed_ok = await self._run_abortable(
+                        stt.run_session(
+                            session_cfg,
+                            audio_stream.chunks(),
+                            collect_or_forward,
+                            vocabulary=extra_vocab,
+                        ),
+                        aborted,
                     )
+                    if not completed_ok:
+                        log.info("Session aborted during online STT (%s)", dialect)
+                        return
                     if (
                         cfg.stt.mode == STT_MODE_BOTH
                         and getattr(stt, "final_model", None) == STT_LIVE_MODEL
@@ -765,6 +851,9 @@ class MynaBackendProxy:
                     if not error_box:
                         self.last_fallback_reason = ""
                 except Exception as exc:
+                    if aborted.is_set():
+                        log.info("Session aborted during online STT (%s)", dialect)
+                        return
                     online_attempt_active = False
                     safe_err = sanitize_error(exc)
                     if any_committed or not cfg.stt.fallback_to_local or local_path is None:
@@ -789,12 +878,20 @@ class MynaBackendProxy:
                         )
                     await emit_event(make_progress(PHASE_PREPARING, snippet="Offline fallback…"))
                     try:
-                        await LocalMynaClient(local_path).run_session(
-                            session_cfg,
-                            audio_stream.chunks(),
-                            collect_or_forward,
+                        completed_ok = await self._run_abortable(
+                            LocalMynaClient(local_path).run_session(
+                                session_cfg,
+                                audio_stream.chunks(),
+                                collect_or_forward,
+                            ),
+                            aborted,
                         )
+                        if not completed_ok:
+                            log.info("Session aborted during local fallback STT (%s)", dialect)
+                            return
                     except Exception as local_exc:
+                        if aborted.is_set():
+                            return
                         safe_local = sanitize_error(local_exc)
                         log.warning("Local fallback STT failed: %s", safe_local)
                         await emit_event(
@@ -805,19 +902,27 @@ class MynaBackendProxy:
                 online_attempt_active = False
                 assert local_path is not None
                 try:
-                    await LocalMynaClient(local_path).run_session(
-                        session_cfg,
-                        audio_stream.chunks(),
-                        collect_or_forward,
+                    completed_ok = await self._run_abortable(
+                        LocalMynaClient(local_path).run_session(
+                            session_cfg,
+                            audio_stream.chunks(),
+                            collect_or_forward,
+                        ),
+                        aborted,
                     )
+                    if not completed_ok:
+                        log.info("Session aborted during local STT (%s)", dialect)
+                        return
                 except Exception as local_exc:
+                    if aborted.is_set():
+                        return
                     safe_local = sanitize_error(local_exc)
                     log.warning("Local STT failed: %s", safe_local)
                     await emit_event(make_error("adapter_crash", f"Local STT failed: {safe_local}"))
                     return
 
-            if aborted.is_set() and not committed_segments and not done_text_box:
-                log.info("Session aborted before transcript (%s)", dialect)
+            if aborted.is_set():
+                log.info("Session aborted before completion (%s)", dialect)
                 return
 
             raw_text = (
@@ -850,8 +955,9 @@ class MynaBackendProxy:
                 llm_model: str | None = None
 
                 await emit_event(make_progress(PHASE_TRANSCRIBING, snippet="Rewriting…"))
-                api_key = self._secret_lookup(
-                    SERVICE_GOOGLE if cfg.llm.provider == "google" else SERVICE_OPENAI
+                api_key = await asyncio.to_thread(
+                    self._secret_lookup,
+                    SERVICE_GOOGLE if cfg.llm.provider == "google" else SERVICE_OPENAI,
                 )
                 try:
                     res = await self._rewrite_engine.rewrite(

@@ -584,12 +584,12 @@ class GoogleGeminiStt:
             try:
                 rate = config.audio_format.sample_rate_hz
                 async for chunk in audio_iter:
-                    if recv_error:
-                        raise recv_error[0]
                     if not chunk:
                         continue
                     if pcm_sink is not None:
                         pcm_sink.extend(chunk)
+                    if recv_error:
+                        raise recv_error[0]
                     if not audible_input:
                         samples = memoryview(chunk)[: len(chunk) - len(chunk) % 2]
                         audible_input = any(
@@ -620,7 +620,7 @@ class GoogleGeminiStt:
                 await connect_cm.__aexit__(None, None, None)
             await _close_gemini_client(client)
 
-        if recv_error and not committed_segments and not last_interim:
+        if recv_error:
             raise recv_error[0]
 
         live_text = heard_so_far()

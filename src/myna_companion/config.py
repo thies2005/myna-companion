@@ -258,8 +258,11 @@ def _validate_config(cfg: CompanionConfig) -> CompanionConfig:
     if ok_url:
         cfg.llm.openai_base_url = url_or_err
     else:
-        log.warning("Invalid openai_base_url (%s); falling back to default", url_or_err)
-        cfg.llm.openai_base_url = LlmConfig.openai_base_url
+        # Fail closed: never redirect a custom endpoint to api.openai.com; preserve the value
+        # so the user can fix it in the UI while RewriteEngine rejects requests until corrected.
+        log.warning(
+            "Invalid openai_base_url (%s); requests will be rejected until corrected", url_or_err
+        )
     cfg.llm.temperature = max(0.0, min(2.0, cfg.llm.temperature))
     cfg.llm.timeout_s = max(2.0, min(120.0, cfg.llm.timeout_s))
 

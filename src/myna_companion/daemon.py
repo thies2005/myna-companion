@@ -460,7 +460,8 @@ class CompanionDaemon:
                 self.rewrite_in_progress = False
 
     async def speak_text(self, text: str) -> dict[str, Any]:
-        if not self.cfg.tts.enabled:
+        cfg = self.cfg
+        if not cfg.tts.enabled:
             return {"ok": False, "error": "TTS is disabled"}
         api_key = await asyncio.to_thread(get_secret, SERVICE_GOOGLE)
         if not api_key:
@@ -468,7 +469,7 @@ class CompanionDaemon:
             self.notifier.send("Google TTS failed", msg)
             return {"ok": False, "error": msg}
         try:
-            await self.tts_engine.speak(text, api_key=api_key, tts_cfg=self.cfg.tts)
+            await self.tts_engine.speak(text, api_key=api_key, tts_cfg=cfg.tts)
             return {"ok": True}
         except Exception as exc:
             safe_err = sanitize_error(exc)
@@ -524,20 +525,19 @@ class CompanionDaemon:
             return {"ok": True}
 
         if action == "rewrite_text":
+            cfg = self.cfg
             text = str(req.get("text") or "").strip()
-            profile = self.cfg.profile_by_id(req.get("profile_id"))
-            vocab = (
-                read_myna_settings().vocabulary if self.cfg.rewrite.include_myna_vocabulary else ()
-            )
+            profile = cfg.profile_by_id(req.get("profile_id"))
+            vocab = read_myna_settings().vocabulary if cfg.rewrite.include_myna_vocabulary else ()
             api_key = await asyncio.to_thread(
                 get_secret,
-                SERVICE_GOOGLE if self.cfg.llm.provider == "google" else SERVICE_OPENAI,
+                SERVICE_GOOGLE if cfg.llm.provider == "google" else SERVICE_OPENAI,
             )
             try:
                 res = await self.rewrite_engine.rewrite(
                     text,
                     profile=profile,
-                    llm_cfg=self.cfg.llm,
+                    llm_cfg=cfg.llm,
                     api_key=api_key,
                     vocabulary=vocab,
                 )
@@ -552,6 +552,7 @@ class CompanionDaemon:
                 return {"ok": False, "error": sanitize_error(exc)}
 
         if action == "rewrite_history_entry":
+            cfg = self.cfg
             try:
                 entry_id = int(req.get("entry_id") or 0)
             except (ValueError, TypeError):
@@ -559,19 +560,17 @@ class CompanionDaemon:
             entry = await asyncio.to_thread(self.history.get_entry, entry_id)
             if entry is None:
                 return {"ok": False, "error": "History entry not found"}
-            profile = self.cfg.profile_by_id(req.get("profile_id"))
-            vocab = (
-                read_myna_settings().vocabulary if self.cfg.rewrite.include_myna_vocabulary else ()
-            )
+            profile = cfg.profile_by_id(req.get("profile_id"))
+            vocab = read_myna_settings().vocabulary if cfg.rewrite.include_myna_vocabulary else ()
             api_key = await asyncio.to_thread(
                 get_secret,
-                SERVICE_GOOGLE if self.cfg.llm.provider == "google" else SERVICE_OPENAI,
+                SERVICE_GOOGLE if cfg.llm.provider == "google" else SERVICE_OPENAI,
             )
             try:
                 res = await self.rewrite_engine.rewrite(
                     entry.raw_text,
                     profile=profile,
-                    llm_cfg=self.cfg.llm,
+                    llm_cfg=cfg.llm,
                     api_key=api_key,
                     vocabulary=vocab,
                 )
@@ -590,21 +589,24 @@ class CompanionDaemon:
                 return {"ok": False, "error": sanitize_error(exc)}
 
         if action == "test_llm":
+            cfg = self.cfg
             api_key = await asyncio.to_thread(
                 get_secret,
-                SERVICE_GOOGLE if self.cfg.llm.provider == "google" else SERVICE_OPENAI,
+                SERVICE_GOOGLE if cfg.llm.provider == "google" else SERVICE_OPENAI,
             )
             ok, detail, latency_ms = await self.rewrite_engine.test_connection(
-                self.cfg.llm, api_key
+                cfg.llm, api_key
             )
             return {"ok": ok, "detail": detail, "latency_ms": latency_ms}
 
         if action == "test_stt":
+            cfg = self.cfg
             api_key = await asyncio.to_thread(get_secret, SERVICE_GOOGLE)
-            ok, detail = await test_google_stt_connection(api_key, self.cfg.stt.mode)
+            ok, detail = await test_google_stt_connection(api_key, cfg.stt.mode)
             return {"ok": ok, "detail": detail}
 
         if action == "status":
+            cfg = self.cfg
             local_path, local_name = self.proxy.resolve_local_provider()
             myna_settings = read_myna_settings()
             google_key = bool(await asyncio.to_thread(get_secret, SERVICE_GOOGLE))
@@ -613,23 +615,23 @@ class CompanionDaemon:
                 "ok": True,
                 "daemon_pid": os.getpid(),
                 "myna_state": self.dbus.state,
-                "rewrite_mode": self.cfg.rewrite.mode,
-                "active_profile": self.cfg.active_profile().id,
-                "active_profile_name": self.cfg.active_profile().name,
-                "online_stt_enabled": self.cfg.stt.online_enabled,
-                "online_stt_active": self.cfg.stt.online_enabled and google_key,
-                "stt_mode": self.cfg.stt.mode,
-                "google_stt_model": stt_models_for_mode(self.cfg.stt.mode)[0],
-                "google_stt_models": list(stt_models_for_mode(self.cfg.stt.mode)),
-                "llm_provider": self.cfg.llm.provider,
+                "rewrite_mode": cfg.rewrite.mode,
+                "active_profile": cfg.active_profile().id,
+                "active_profile_name": cfg.active_profile().name,
+                "online_stt_enabled": cfg.stt.online_enabled,
+                "online_stt_active": cfg.stt.online_enabled and google_key,
+                "stt_mode": cfg.stt.mode,
+                "google_stt_model": stt_models_for_mode(cfg.stt.mode)[0],
+                "google_stt_models": list(stt_models_for_mode(cfg.stt.mode)),
+                "llm_provider": cfg.llm.provider,
                 "llm_model": (
-                    self.cfg.llm.google_model
-                    if self.cfg.llm.provider == "google"
-                    else self.cfg.llm.openai_model
+                    cfg.llm.google_model
+                    if cfg.llm.provider == "google"
+                    else cfg.llm.openai_model
                 ),
-                "tts_enabled": self.cfg.tts.enabled,
-                "tts_model": self.cfg.tts.model,
-                "tts_voice": self.cfg.tts.voice,
+                "tts_enabled": cfg.tts.enabled,
+                "tts_model": cfg.tts.model,
+                "tts_voice": cfg.tts.voice,
                 "local_backend": local_name,
                 "local_socket": str(local_path) if local_path else None,
                 "last_stt_engine": self.proxy.last_stt_engine,

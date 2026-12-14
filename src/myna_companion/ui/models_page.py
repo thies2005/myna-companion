@@ -78,6 +78,7 @@ class ModelsPage(Adw.PreferencesPage):
         )
         self._win = win
         self._syncing = True
+        self._probe_gen = 0
 
         # 1. Online Google STT + offline Parakeet fallback
         stt_group = Adw.PreferencesGroup(
@@ -319,6 +320,9 @@ class ModelsPage(Adw.PreferencesPage):
         self._refresh_async_probes()
 
     def _refresh_async_probes(self) -> None:
+        self._probe_gen += 1
+        gen = self._probe_gen
+
         def worker() -> None:
             local_path, local_name = discover_local_provider_socket()
             g_keyring = has_keyring_secret(SERVICE_GOOGLE)
@@ -327,6 +331,7 @@ class ModelsPage(Adw.PreferencesPage):
             o_any = o_keyring or bool(get_secret(SERVICE_OPENAI))
             GLib.idle_add(
                 self._apply_async_probes,
+                gen,
                 local_path,
                 local_name,
                 g_keyring,
@@ -339,6 +344,7 @@ class ModelsPage(Adw.PreferencesPage):
 
     def _apply_async_probes(
         self,
+        gen: int,
         local_path: Any,
         local_name: str,
         g_keyring: bool,
@@ -346,7 +352,7 @@ class ModelsPage(Adw.PreferencesPage):
         o_keyring: bool,
         o_any: bool,
     ) -> bool:
-        if getattr(self._win, "_closed", False):
+        if getattr(self._win, "_closed", False) or gen != self._probe_gen:
             return False
         self._local_stt_row.set_title(f"Local fallback engine: {local_name}")
         self._local_stt_row.set_subtitle(

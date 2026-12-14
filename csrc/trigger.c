@@ -101,9 +101,6 @@ int main(int argc, char **argv) {
     int plen = snprintf(payload, sizeof(payload), "{\"action\":\"%s\"}\n", action);
     if (plen <= 0 || (size_t)plen >= sizeof(payload) || send_all(fd, payload, (size_t)plen) != 0) {
         close(fd);
-        if (strcmp(action, "trigger") == 0) {
-            fallback_toggle();
-        }
         return 1;
     }
 
@@ -129,9 +126,6 @@ int main(int argc, char **argv) {
     close(fd);
 
     if (total <= 0) {
-        if (strcmp(action, "trigger") == 0) {
-            fallback_toggle();
-        }
         return 1;
     }
 

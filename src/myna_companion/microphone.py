@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
+import tempfile
 from array import array
 from dataclasses import dataclass
+from pathlib import Path
 
 from myna_companion.paths import MYNA_MICROPHONE_DROPIN_PATH
 
@@ -60,6 +63,23 @@ def preferred_microphone() -> str:
     return ""
 
 
+def _atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".mic-", suffix=".conf", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def apply_microphone(name: str) -> None:
     """Set Myna's native --target without changing the desktop's default input."""
     if name == preferred_microphone():
@@ -69,21 +89,20 @@ def apply_microphone(name: str) -> None:
 
     path = MYNA_MICROPHONE_DROPIN_PATH
     previous = path.read_text(encoding="utf-8") if path.exists() else None
-    if name:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        argument = json.dumps(name.replace("%", "%%"), ensure_ascii=False)
-        path.write_text(f"[Service]\nExecStart=\n{TARGET_COMMAND}{argument}\n", encoding="utf-8")
-    else:
-        path.unlink()
-
     try:
+        if name:
+            argument = json.dumps(name.replace("%", "%%"), ensure_ascii=False)
+            _atomic_write(path, f"[Service]\nExecStart=\n{TARGET_COMMAND}{argument}\n")
+        else:
+            path.unlink(missing_ok=True)
+
         _run("systemctl", "--user", "daemon-reload")
         _run("systemctl", "--user", "restart", MYNA_SERVICE)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         if previous is None:
             path.unlink(missing_ok=True)
         else:
-            path.write_text(previous, encoding="utf-8")
+            _atomic_write(path, previous)
         try:
             _run("systemctl", "--user", "daemon-reload")
             _run("systemctl", "--user", "restart", MYNA_SERVICE)

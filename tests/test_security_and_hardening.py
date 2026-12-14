@@ -58,6 +58,10 @@ def test_validate_openai_base_url_policy() -> None:
         "http://169.254.169.254/latest/meta-data",
         "https://user:pass@api.openai.com/v1",
         "https://api.openai.com/v1\nX-Injected: 1",
+        "https://[::1/v1",
+        "https://api.openai.com:99999/v1",
+        "https://api.openai.com/v1?key=secret",
+        "https://api.openai.com/v1#frag",
     ):
         ok, _err = validate_openai_base_url(bad)
         assert ok is False, f"Expected rejection for {bad!r}"
@@ -96,11 +100,16 @@ def test_config_corrupt_toml_and_multiline_escaping(tmp_path: Path) -> None:
     assert '"""' in match[0].system_prompt
     assert match[0].system_prompt.endswith('"')
 
-    # Unsafe URL in TOML falls back to safe default
+    # Unsafe URL in TOML is preserved (fail-closed) rather than silently redirected to OpenAI
     bad_toml = tmp_path / "bad_url.toml"
-    bad_toml.write_text('[llm]\nopenai_base_url = "http://169.254.169.254/v1"\n', encoding="utf-8")
+    bad_toml.write_text(
+        '[llm]\nprovider = "openai_compat"\nopenai_base_url = "http://169.254.169.254/v1"\n',
+        encoding="utf-8",
+    )
     loaded_bad = load_config(bad_toml)
-    assert loaded_bad.llm.openai_base_url.startswith("https://")
+    assert loaded_bad.llm.openai_base_url == "http://169.254.169.254/v1"
+    ok_url, _ = validate_openai_base_url(loaded_bad.llm.openai_base_url)
+    assert ok_url is False
 
 
 def test_history_permissions_like_escaping_and_count(tmp_path: Path) -> None:
@@ -159,6 +168,15 @@ def test_protocol_validation_and_ie115_pipelining() -> None:
     assert ie_cfg.language == "de"
     assert ie_cfg.output_language == "en"
 
+    # Partial update preserves base fields
+    ie_updated, _ = session_config_from_ie115(
+        {"session": {"audio": {"input": {"transcription": {"keywords": ["Myna"]}}}}},
+        base=ie_cfg,
+    )
+    assert ie_updated.language == "de"
+    assert ie_updated.output_language == "en"
+    assert ie_updated.keywords == ("Myna",)
+
     with pytest.raises(ValueError):
         decode_ie115_audio_append({"audio": 12345})
     with pytest.raises(ValueError):
@@ -208,6 +226,16 @@ async def test_replayable_audio_stream_caps_bytes() -> None:
     replayed2 = [c async for c in stream2.chunks()]
     assert b"".join(replayed2) == b""
 
+    # Non-retaining mode with enforce_total_cap still bounds cumulative audio (M2)
+    stream3 = ReplayableAudioStream(max_bytes=10, retain_history=False, enforce_total_cap=True)
+    assert await stream3.push(b"12345") is True
+    # Drain first chunk so _buffered_bytes drops to 0
+    it3 = stream3.chunks()
+    assert await anext(it3) == b"12345"
+    assert await stream3.push(b"67890") is True
+    assert await stream3.push(b"X") is False
+    assert stream3.overflowed is True
+
 
 def test_call_daemon_size_cap_and_action_precedence(tmp_path: Path) -> None:
     sock_path = tmp_path / "ctl.sock"
@@ -252,4 +280,37 @@ def test_call_daemon_size_cap_and_action_precedence(tmp_path: Path) -> None:
 def test_system_integration_quoting_helpers() -> None:
     assert _quote_systemd_exec(Path('/path/with "quotes" and space')) == '"/path/with \\"quotes\\" and space"'
     assert _quote_desktop_exec(Path("/path/with space/bin")) == '"/path/with space/bin"'
+    assert _quote_desktop_exec(Path("/path/100%/bin")) == "/path/100%%/bin"
     assert _quote_desktop_exec(Path("/simple/bin")) == "/simple/bin"
+    with pytest.raises(ValueError):
+        _quote_desktop_exec(Path("/bad\npath/bin"))
+    with pytest.raises(ValueError):
+        _quote_systemd_exec(Path("/bad\npath/bin"))
+
+
+@pytest.mark.asyncio
+async def test_daemon_test_llm_uses_consistent_config_snapshot(monkeypatch) -> None:
+    from myna_companion.daemon import CompanionDaemon
+    from myna_companion.secrets import SERVICE_GOOGLE
+
+    daemon = CompanionDaemon()
+    daemon.cfg.llm.provider = "google"
+    captured: list[tuple[str, str]] = []
+
+    def slow_secret(svc: str) -> str:
+        # Simulate reload_config() replacing self.cfg while keyring lookup is in flight
+        new_cfg = CompanionConfig()
+        new_cfg.llm.provider = "openai_compat"
+        daemon.cfg = new_cfg
+        return f"secret-for-{svc}"
+
+    async def fake_test_conn(llm_cfg, api_key: str):
+        captured.append((llm_cfg.provider, api_key))
+        return True, "ok", 1
+
+    monkeypatch.setattr("myna_companion.daemon.get_secret", slow_secret)
+    monkeypatch.setattr(daemon.rewrite_engine, "test_connection", fake_test_conn)
+
+    resp = await daemon.handle_rpc({"action": "test_llm"})
+    assert resp["ok"] is True
+    assert captured == [("google", f"secret-for-{SERVICE_GOOGLE}")]

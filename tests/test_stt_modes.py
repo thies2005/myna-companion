@@ -296,6 +296,23 @@ async def test_both_mode_still_batches_every_sample_when_live_drops_out(install_
     assert _done_texts(events) == ["Hello world."]
 
 
+async def test_both_mode_preserves_chunk_when_live_receiver_fails_between_sends(install_fake):
+    class _FailingRecvSession(_FakeLiveSession):
+        async def receive(self):
+            await self._queue.get()
+            raise ConnectionError("receiver crashed")
+            yield  # pragma: no cover
+
+    live = _FailingRecvSession([_server(interim="hi")])
+    fake = install_fake(_FakeGemini(live, batch_text="All three chunks."))
+    events: list[dict] = []
+
+    await _run("both", events)
+
+    assert _pcm_of(fake.batch_requests[0][1]) == ALL_PCM
+    assert _done_texts(events) == ["All three chunks."]
+
+
 async def test_both_mode_announces_ready_when_live_never_connects(install_fake):
     fake = install_fake(
         _FakeGemini(None, batch_text="Hello world.", connect_error=ConnectionError("offline"))

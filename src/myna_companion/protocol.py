@@ -340,7 +340,9 @@ def session_config_from_start(msg: dict[str, Any]) -> tuple[SessionConfig, str |
     return cfg, (str(ver) if ver is not None else None)
 
 
-def session_config_from_ie115(msg: dict[str, Any]) -> tuple[SessionConfig, str | None]:
+def session_config_from_ie115(
+    msg: dict[str, Any], *, base: SessionConfig | None = None
+) -> tuple[SessionConfig, str | None]:
     session = _require_dict(msg.get("session"), "session")
     audio = _require_dict(session.get("audio"), "session.audio")
     audio_input = _require_dict(audio.get("input"), "session.audio.input")
@@ -348,24 +350,54 @@ def session_config_from_ie115(msg: dict[str, Any]) -> tuple[SessionConfig, str |
     transcription = _require_dict(
         audio_input.get("transcription"), "session.audio.input.transcription"
     )
-    rate = _parse_int_field(fmt_raw.get("rate"), "rate", default=IE115_PCM_RATE)
+    default_rate = base.audio_format.sample_rate_hz if base is not None else IE115_PCM_RATE
+    rate = _parse_int_field(fmt_raw.get("rate"), "rate", default=default_rate)
     fmt = _validate_audio_format(sample_rate_hz=rate, channels=1, sample_width_bytes=2)
-    kws = _parse_keywords(transcription.get("keywords"))
-    prompt_val = transcription.get("prompt") or session.get("prompt")
-    cfg = SessionConfig(
-        audio_format=fmt,
-        language=transcription.get("language") if isinstance(transcription.get("language"), str) else None,
-        output_language=(
+
+    if "keywords" in transcription:
+        kws = _parse_keywords(transcription.get("keywords"))
+    else:
+        kws = base.keywords if base is not None else ()
+
+    if "language" in transcription:
+        language = (
+            transcription.get("language")
+            if isinstance(transcription.get("language"), str)
+            else None
+        )
+    else:
+        language = base.language if base is not None else None
+
+    if "output_language" in transcription:
+        output_language = (
             transcription.get("output_language")
             if isinstance(transcription.get("output_language"), str)
             else None
-        ),
-        prompt=prompt_val if isinstance(prompt_val, str) else None,
-        timestamp_granularity=(
+        )
+    else:
+        output_language = base.output_language if base is not None else None
+
+    if "prompt" in transcription or "prompt" in session:
+        prompt_val = transcription.get("prompt") if "prompt" in transcription else session.get("prompt")
+        prompt = prompt_val if isinstance(prompt_val, str) else None
+    else:
+        prompt = base.prompt if base is not None else None
+
+    if "timestamp_granularity" in transcription:
+        ts_gran = (
             transcription.get("timestamp_granularity")
             if isinstance(transcription.get("timestamp_granularity"), str)
             else None
-        ),
+        )
+    else:
+        ts_gran = base.timestamp_granularity if base is not None else None
+
+    cfg = SessionConfig(
+        audio_format=fmt,
+        language=language,
+        output_language=output_language,
+        prompt=prompt,
+        timestamp_granularity=ts_gran,
         keywords=kws,
     )
     req_model = transcription.get("model")

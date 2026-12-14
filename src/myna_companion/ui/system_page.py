@@ -30,6 +30,7 @@ class SystemPage(Adw.PreferencesPage):
         self._syncing = True
         self._proxy_busy = False
         self._shortcut_busy = False
+        self._refresh_gen = 0
 
         # 0. Microphone selection & input level test
         mic_group = Adw.PreferencesGroup(
@@ -37,10 +38,12 @@ class SystemPage(Adw.PreferencesPage):
             description="Apply restarts Myna with the selected input.",
         )
         mic_actions = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
-        refresh_mics = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh microphones")
-        refresh_mics.update_property([Gtk.AccessibleProperty.LABEL], ["Refresh microphones"])
-        refresh_mics.connect("clicked", lambda _b: self._refresh_microphones())
-        mic_actions.append(refresh_mics)
+        self._mic_refresh_btn = Gtk.Button(
+            icon_name="view-refresh-symbolic", tooltip_text="Refresh microphones"
+        )
+        self._mic_refresh_btn.update_property([Gtk.AccessibleProperty.LABEL], ["Refresh microphones"])
+        self._mic_refresh_btn.connect("clicked", lambda _b: self._refresh_microphones())
+        mic_actions.append(self._mic_refresh_btn)
         self._mic_apply = Gtk.Button(label="Apply")
         self._mic_apply.connect("clicked", self._on_apply_mic)
         mic_actions.append(self._mic_apply)
@@ -195,6 +198,8 @@ class SystemPage(Adw.PreferencesPage):
 
     def refresh_all(self) -> None:
         self._refresh_microphones()
+        self._refresh_gen += 1
+        gen = self._refresh_gen
         # Snapshot daemon status on the GTK main thread before passing to worker thread.
         status_snapshot = dict(self._win._last_status) if self._win._last_status else None
 
@@ -215,18 +220,19 @@ class SystemPage(Adw.PreferencesPage):
                 report = sysint.collect_diagnostics(status_snapshot)
             except Exception as exc:
                 report = f"Diagnostics error: {exc}"
-            GLib.idle_add(self._apply_refresh, pkgs, proxy_on, kb, report)
+            GLib.idle_add(self._apply_refresh, gen, pkgs, proxy_on, kb, report)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_refresh(
         self,
+        gen: int,
         pkgs: dict[str, Any],
         proxy_on: bool,
         kb: Any,
         report: str,
     ) -> bool:
-        if getattr(self._win, "_closed", False):
+        if getattr(self._win, "_closed", False) or gen != self._refresh_gen:
             return False
         self._pkg_row.set_subtitle(
             f"myna-config {pkgs.get('myna_config_deb', 'unknown')} · myna & myna-parakeet snaps untouched"
@@ -313,6 +319,7 @@ class SystemPage(Adw.PreferencesPage):
     def _update_mic_controls(self) -> None:
         ready = not (self._mic_busy or self._mic_refreshing)
         self._mic_row.set_sensitive(ready)
+        self._mic_refresh_btn.set_sensitive(ready)
         self._mic_apply.set_sensitive(ready and self._selected_mic() != self._applied_mic)
         self._mic_test.set_sensitive(ready)
 

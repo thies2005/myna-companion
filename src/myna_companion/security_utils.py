@@ -61,9 +61,15 @@ def validate_openai_base_url(url: str) -> tuple[bool, str]:
         return False, "Base URL cannot be empty"
     if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
         return False, "Base URL cannot contain control characters"
-    parsed = urlparse(cleaned)
+    try:
+        parsed = urlparse(cleaned)
+        _ = parsed.port
+    except ValueError:
+        return False, "Base URL is malformed or has an invalid port"
     if parsed.username or parsed.password:
         return False, "Base URL must not contain embedded credentials"
+    if parsed.query or parsed.fragment:
+        return False, "Base URL must not contain query parameters or fragments"
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
     if scheme not in ("https", "http"):
