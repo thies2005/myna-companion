@@ -33,7 +33,9 @@ def wrap_tts_audio_as_wav(audio_bytes: bytes, mime_type: str | None) -> tuple[by
     rate = 24_000
     m = re.search(r"rate=(\d+)", mt)
     if m:
-        rate = int(m.group(1))
+        parsed_rate = int(m.group(1))
+        if 8_000 <= parsed_rate <= 192_000:
+            rate = parsed_rate
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
@@ -64,8 +66,10 @@ class GoogleTtsEngine:
     def __init__(self) -> None:
         self._proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
+        self._generation = 0
 
     async def stop(self) -> None:
+        self._generation += 1
         proc = self._proc
         if proc is not None and proc.returncode is None:
             with contextlib.suppress(ProcessLookupError):
@@ -108,12 +112,18 @@ class GoogleTtsEngine:
                 )
             ),
         )
-        async with asyncio.timeout(timeout_s):
-            response = await client.aio.models.generate_content(
-                model=tts_cfg.model,
-                contents=prompt,
-                config=cfg,
-            )
+        try:
+            async with asyncio.timeout(timeout_s):
+                response = await client.aio.models.generate_content(
+                    model=tts_cfg.model,
+                    contents=prompt,
+                    config=cfg,
+                )
+        finally:
+            with contextlib.suppress(Exception):
+                await client.aio.aclose()
+            with contextlib.suppress(Exception):
+                client.close()
 
         candidates = getattr(response, "candidates", None) or []
         for cand in candidates:
@@ -122,13 +132,21 @@ class GoogleTtsEngine:
             for part in parts:
                 inline = getattr(part, "inline_data", None)
                 if inline and getattr(inline, "data", None):
-                    return wrap_tts_audio_as_wav(bytes(inline.data), getattr(inline, "mime_type", None))
+                    return wrap_tts_audio_as_wav(
+                        bytes(inline.data), getattr(inline, "mime_type", None)
+                    )
         raise RuntimeError("Gemini TTS returned no audio data")
 
     async def speak(self, text: str, *, api_key: str, tts_cfg: TtsConfig) -> None:
+        # Interrupt any active playback immediately before waiting on the playback lock.
+        await self.stop()
+        my_gen = self._generation
         async with self._lock:
-            await self.stop()
+            if my_gen != self._generation:
+                return
             audio_bytes, ext = await self.synthesize(text, api_key=api_key, tts_cfg=tts_cfg)
+            if my_gen != self._generation:
+                return
             player = _find_audio_player(ext)
             if not player:
                 raise RuntimeError("No audio player found (expected pw-play, paplay, or ffplay)")

@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import stat
 import wave
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
@@ -33,6 +34,7 @@ from myna_companion.protocol import (
     make_final,
     make_progress,
 )
+from myna_companion.security_utils import sanitize_error
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +49,13 @@ def _make_gemini_client(api_key: str) -> Any:
         api_key=api_key,
         http_options=types.HttpOptions(api_version="v1beta"),
     )
+
+
+async def _close_gemini_client(client: Any) -> None:
+    with contextlib.suppress(Exception):
+        await client.aio.aclose()
+    with contextlib.suppress(Exception):
+        client.close()
 
 
 def pcm_to_wav_bytes(pcm_bytes: bytes, fmt: AudioFormat) -> bytes:
@@ -66,8 +75,11 @@ def discover_local_provider_socket(
     """Find an installed local Myna backend socket via provider.env files."""
     if override := os.environ.get("MYNA_UPSTREAM_SOCKET"):
         p = Path(override)
-        if p.exists():
-            return p, "custom-upstream"
+        try:
+            if p.is_absolute() and stat.S_ISSOCK(p.stat().st_mode):
+                return p, "custom-upstream"
+        except OSError:
+            pass
 
     candidates: list[tuple[int, Path, str]] = []
     if not base_dir.exists():
@@ -83,9 +95,16 @@ def discover_local_provider_socket(
                 k, v = line.split("=", 1)
                 vals[k.strip()] = v.strip().strip('"').strip("'")
             sock_name = vals.get("UNIX_SOCKET", "myna.sock")
-            sock_path = env_path.parent / sock_name
+            if not sock_name or "/" in sock_name or "\\" in sock_name or sock_name in (".", ".."):
+                log.warning("Ignoring invalid UNIX_SOCKET=%r in %s", sock_name, env_path)
+                continue
+            parent_resolved = env_path.parent.resolve()
+            sock_path = (env_path.parent / sock_name).resolve()
+            if sock_path.parent != parent_resolved:
+                log.warning("Ignoring out-of-directory UNIX_SOCKET=%r in %s", sock_name, env_path)
+                continue
             snap_name = vals.get("SNAP_NAME") or env_path.parts[-5]
-            if sock_path.exists():
+            if stat.S_ISSOCK(sock_path.stat().st_mode):
                 priority = 0 if snap_name == "myna-parakeet" else 1
                 candidates.append((priority, sock_path, snap_name))
         except OSError:
@@ -118,6 +137,8 @@ class LocalMynaClient:
                     if isinstance(raw, bytes):
                         continue
                     msg = json.loads(raw)
+                    if not isinstance(msg, dict):
+                        continue
                     if msg.get("type") == "session.created":
                         continue
                     if msg.get("type") == "capabilities":
@@ -176,7 +197,7 @@ class LocalMynaClient:
                 if isinstance(raw, bytes):
                     continue
                 msg = json.loads(raw)
-                if "event" not in msg:
+                if not isinstance(msg, dict) or "event" not in msg:
                     continue
                 await emit(msg)
                 if msg.get("event") in TERMINAL_EVENTS:
@@ -294,13 +315,16 @@ class GoogleGeminiStt:
             temperature=0.0,
             audio_transcription_config=self._build_atc(config, vocabulary),
         )
-
-        async with asyncio.timeout(self._cfg.timeout_s):
-            response = await client.aio.models.generate_content(
-                model="gemini-3.5-transcribe",
-                contents=[types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")],
-                config=gen_cfg,
-            )
+        model_name = self._cfg.google_model or "gemini-3.5-transcribe"
+        try:
+            async with asyncio.timeout(self._cfg.timeout_s):
+                response = await client.aio.models.generate_content(
+                    model=model_name,
+                    contents=[types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")],
+                    config=gen_cfg,
+                )
+        finally:
+            await _close_gemini_client(client)
 
         text = self._extract_batch_text(response)
         if not text:
@@ -333,81 +357,105 @@ class GoogleGeminiStt:
         seg_idx = 0
         audio_ended = asyncio.Event()
         done_event = asyncio.Event()
+        recv_error: list[BaseException] = []
 
-        async with asyncio.timeout(self._cfg.timeout_s + 300.0):
-            async with client.aio.live.connect(
-                model="gemini-3.5-transcribe-live",
-                config=live_cfg,
-            ) as session:
-                await emit(make_progress(PHASE_READY))
+        connect_cm = client.aio.live.connect(
+            model=self._cfg.google_model,
+            config=live_cfg,
+        )
+        try:
+            async with asyncio.timeout(self._cfg.timeout_s):
+                session = await connect_cm.__aenter__()
+        except BaseException:
+            await _close_gemini_client(client)
+            raise
 
-                async def receive_loop() -> None:
-                    nonlocal seg_idx, last_interim
-                    try:
-                        async for message in session.receive():
-                            sc = getattr(message, "server_content", None)
-                            if not sc:
-                                continue
-                            interim = getattr(sc, "interim_input_transcription", None)
-                            if interim and getattr(interim, "text", None):
-                                itxt = str(interim.text).strip()
-                                if itxt:
-                                    last_interim = itxt
-                                    await emit(
-                                        make_final(
-                                            itxt,
-                                            disposition=DISPOSITION_UNSTABLE,
-                                        )
-                                    )
-                                    await emit(
-                                        make_progress(
-                                            PHASE_TRANSCRIBING,
-                                            snippet=itxt,
-                                        )
-                                    )
-                            final = getattr(sc, "input_transcription", None)
-                            if final and getattr(final, "text", None):
-                                txt = str(final.text).strip()
-                                if txt:
-                                    committed_segments.append(txt)
-                                    last_interim = ""
-                                    await emit(
-                                        make_final(
-                                            txt,
-                                            disposition=DISPOSITION_COMMITTED,
-                                            segment_index=seg_idx,
-                                        )
-                                    )
-                                    seg_idx += 1
-                            if audio_ended.is_set() and (
-                                getattr(sc, "generation_complete", False)
-                                or getattr(sc, "turn_complete", False)
-                            ):
-                                done_event.set()
-                                return
-                    finally:
-                        done_event.set()
+        try:
+            await emit(make_progress(PHASE_READY))
 
-                recv_task = asyncio.create_task(receive_loop())
+            async def receive_loop() -> None:
+                nonlocal seg_idx, last_interim
                 try:
-                    rate = config.audio_format.sample_rate_hz
-                    async for chunk in audio_iter:
-                        if not chunk:
+                    async for message in session.receive():
+                        sc = getattr(message, "server_content", None)
+                        if not sc:
                             continue
-                        if pcm_sink is not None:
-                            pcm_sink.extend(chunk)
-                        await session.send_realtime_input(
-                            audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={rate}")
-                        )
-
-                    audio_ended.set()
-                    await session.send_realtime_input(audio_stream_end=True)
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(done_event.wait(), timeout=2.5)
+                        interim = getattr(sc, "interim_input_transcription", None)
+                        if interim and getattr(interim, "text", None):
+                            itxt = str(interim.text).strip()
+                            if itxt:
+                                last_interim = itxt
+                                await emit(
+                                    make_final(
+                                        itxt,
+                                        disposition=DISPOSITION_UNSTABLE,
+                                    )
+                                )
+                                await emit(
+                                    make_progress(
+                                        PHASE_TRANSCRIBING,
+                                        snippet=itxt,
+                                    )
+                                )
+                        final = getattr(sc, "input_transcription", None)
+                        if final and getattr(final, "text", None):
+                            txt = str(final.text).strip()
+                            if txt:
+                                committed_segments.append(txt)
+                                last_interim = ""
+                                await emit(
+                                    make_final(
+                                        txt,
+                                        disposition=DISPOSITION_COMMITTED,
+                                        segment_index=seg_idx,
+                                    )
+                                )
+                                seg_idx += 1
+                        if audio_ended.is_set() and (
+                            getattr(sc, "generation_complete", False)
+                            or getattr(sc, "turn_complete", False)
+                        ):
+                            done_event.set()
+                            return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    recv_error.append(exc)
                 finally:
+                    done_event.set()
+
+            recv_task = asyncio.create_task(receive_loop())
+            try:
+                rate = config.audio_format.sample_rate_hz
+                async for chunk in audio_iter:
+                    if recv_error:
+                        raise recv_error[0]
+                    if not chunk:
+                        continue
+                    if pcm_sink is not None:
+                        pcm_sink.extend(chunk)
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={rate}")
+                    )
+
+                audio_ended.set()
+                if recv_error:
+                    raise recv_error[0]
+                await session.send_realtime_input(audio_stream_end=True)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(done_event.wait(), timeout=2.5)
+            finally:
+                if not recv_task.done():
                     recv_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await recv_task
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await recv_task
+        finally:
+            with contextlib.suppress(Exception):
+                await connect_cm.__aexit__(None, None, None)
+            await _close_gemini_client(client)
+
+        if recv_error and not committed_segments and not last_interim:
+            raise recv_error[0]
 
         if not committed_segments and last_interim:
             committed_segments.append(last_interim)
@@ -427,10 +475,10 @@ async def test_google_stt_connection(api_key: str, model: str) -> tuple[bool, st
     """Quick connectivity & credential check against Gemini v1beta STT API."""
     if not api_key.strip():
         return False, "Missing Google Gemini API key"
+    client = _make_gemini_client(api_key.strip())
     try:
         from google.genai import types
 
-        client = _make_gemini_client(api_key.strip())
         if model == "gemini-3.5-transcribe-live":
             async with asyncio.timeout(8.0):
                 async with client.aio.live.connect(
@@ -446,4 +494,6 @@ async def test_google_stt_connection(api_key: str, model: str) -> tuple[bool, st
             info = await client.aio.models.get(model=model)
             return True, f"Model available: {getattr(info, 'name', model)}"
     except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
+        return False, f"{type(exc).__name__}: {sanitize_error(exc)}"
+    finally:
+        await _close_gemini_client(client)

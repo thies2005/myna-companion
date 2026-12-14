@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
 import tomllib
@@ -10,6 +11,9 @@ from pathlib import Path
 from typing import Any
 
 from myna_companion.paths import CONFIG_PATH
+from myna_companion.security_utils import ensure_private_dir, validate_openai_base_url
+
+log = logging.getLogger(__name__)
 
 REWRITE_MODES = ("double_tap", "auto", "off")
 STT_GOOGLE_MODELS = (
@@ -177,18 +181,33 @@ def _merge_dataclass(dc_cls: type[Any], raw: dict[str, Any] | None) -> Any:
         return defaults
     kwargs = {}
     for field_name in defaults.__dataclass_fields__:
-        val = raw.get(field_name, getattr(defaults, field_name))
-        expected = type(getattr(defaults, field_name))
-        if expected is bool:
-            kwargs[field_name] = bool(val)
-        elif expected is int:
-            kwargs[field_name] = int(val)
-        elif expected is float:
-            kwargs[field_name] = float(val)
-        elif expected is str:
-            kwargs[field_name] = str(val)
-        else:
-            kwargs[field_name] = val
+        default_val = getattr(defaults, field_name)
+        val = raw.get(field_name, default_val)
+        expected = type(default_val)
+        try:
+            if expected is bool:
+                kwargs[field_name] = bool(val)
+            elif expected is int:
+                if isinstance(val, bool):
+                    raise TypeError("bool is not int")
+                kwargs[field_name] = int(val)
+            elif expected is float:
+                if isinstance(val, bool):
+                    raise TypeError("bool is not float")
+                kwargs[field_name] = float(val)
+            elif expected is str:
+                kwargs[field_name] = str(val)
+            else:
+                kwargs[field_name] = val
+        except (ValueError, TypeError):
+            log.warning(
+                "Invalid config value for %s.%s=%r; using default %r",
+                dc_cls.__name__,
+                field_name,
+                val,
+                default_val,
+            )
+            kwargs[field_name] = default_val
     return dc_cls(**kwargs)
 
 
@@ -208,6 +227,12 @@ def _validate_config(cfg: CompanionConfig) -> CompanionConfig:
 
     if cfg.llm.provider not in LLM_PROVIDERS:
         cfg.llm.provider = "google"
+    ok_url, url_or_err = validate_openai_base_url(cfg.llm.openai_base_url)
+    if ok_url:
+        cfg.llm.openai_base_url = url_or_err
+    else:
+        log.warning("Invalid openai_base_url (%s); falling back to default", url_or_err)
+        cfg.llm.openai_base_url = LlmConfig.openai_base_url
     cfg.llm.temperature = max(0.0, min(2.0, cfg.llm.temperature))
     cfg.llm.timeout_s = max(2.0, min(120.0, cfg.llm.timeout_s))
 
@@ -228,8 +253,12 @@ def _validate_config(cfg: CompanionConfig) -> CompanionConfig:
 def load_config(path: Path = CONFIG_PATH) -> CompanionConfig:
     if not path.exists():
         return CompanionConfig()
-    with path.open("rb") as f:
-        raw = tomllib.load(f)
+    try:
+        with path.open("rb") as f:
+            raw = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        log.warning("Failed to parse config %s (%s); using defaults", path, exc)
+        return CompanionConfig()
 
     profiles_raw = raw.get("profiles")
     profiles: list[RewriteProfile] = []
@@ -272,7 +301,7 @@ def _toml_value(val: Any) -> str:
     if isinstance(val, float):
         return repr(val)
     s = str(val)
-    if "\n" in s and '"""' not in s:
+    if "\n" in s and "\r" not in s and '"""' not in s and not s.endswith('"'):
         escaped = s.replace("\\", "\\\\")
         return f'"""\n{escaped}"""'
     escaped = (
@@ -309,7 +338,7 @@ def serialize_config(cfg: CompanionConfig) -> str:
 
 
 def save_config(cfg: CompanionConfig, path: Path = CONFIG_PATH) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(path.parent)
     text = serialize_config(cfg)
     fd, tmp_name = tempfile.mkstemp(prefix=".config-", suffix=".toml", dir=str(path.parent))
     try:
