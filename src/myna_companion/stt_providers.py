@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import stat
+import struct
 import wave
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
@@ -17,7 +18,14 @@ from typing import Any
 from websockets.asyncio.client import unix_connect
 from websockets.exceptions import ConnectionClosed
 
-from myna_companion.config import SttConfig
+from myna_companion.config import (
+    STT_BATCH_MODEL,
+    STT_LIVE_MODEL,
+    STT_MODE_BATCH,
+    STT_MODE_LIVE,
+    SttConfig,
+    stt_models_for_mode,
+)
 from myna_companion.paths import SNAP_PROVIDER_GLOB_BASE
 from myna_companion.protocol import (
     DISPOSITION_COMMITTED,
@@ -39,6 +47,10 @@ from myna_companion.security_utils import sanitize_error
 log = logging.getLogger(__name__)
 
 EmitFn = Callable[[dict[str, Any]], Awaitable[None]]
+
+# Ignore near-silence for preview only. Google's vocabulary can produce a partial
+# before the first audible PCM samples arrive.
+_PREVIEW_PCM_MIN_PEAK = 96
 
 
 def _make_gemini_client(api_key: str) -> Any:
@@ -216,11 +228,27 @@ class LocalMynaClient:
 
 
 class GoogleGeminiStt:
-    """Google Gemini 3.5 Transcribe STT client (live WebSocket and batch modes on v1beta)."""
+    """Google Gemini 3.5 Transcribe STT client (live WebSocket and batch modes on v1beta).
+
+    The configured STT mode decides what an utterance produces:
+
+    * ``live``: ``gemini-3.5-transcribe-live`` streams unstable partials for display and
+      committed segments; those segments are the final text.
+    * ``batch``: ``gemini-3.5-transcribe`` transcribes the whole recording after the last
+      audio chunk. Nothing is emitted while you speak.
+    * ``both``: the live model only supplies unstable partials, and the batch model supplies
+      the single committed transcript. If batch fails the live text is committed instead, so
+      neither a live dropout nor a batch error on its own loses the utterance.
+
+    Myna inserts committed text and only displays unstable text, so exactly one path ever
+    emits a committed ``transcription.final`` and the terminal ``transcription.done``.
+    """
 
     def __init__(self, api_key: str, stt_cfg: SttConfig) -> None:
         self._api_key = api_key
         self._cfg = stt_cfg
+        self.final_model: str | None = None
+        """The model that produced the last committed transcript, once there is one."""
 
     @staticmethod
     def _build_vocabulary(config: SessionConfig, extra_vocab: tuple[str, ...]) -> list[str]:
@@ -278,10 +306,52 @@ class GoogleGeminiStt:
         vocabulary: tuple[str, ...] = (),
         pcm_sink: bytearray | None = None,
     ) -> None:
-        if self._cfg.google_model == "gemini-3.5-transcribe-live":
-            await self._run_live(config, audio_iter, emit, vocabulary=vocabulary, pcm_sink=pcm_sink)
+        if self._cfg.mode == STT_MODE_BATCH:
+            await self._run_batch(
+                config, audio_iter, emit, vocabulary=vocabulary, pcm_sink=pcm_sink
+            )
+        elif self._cfg.mode == STT_MODE_LIVE:
+            await self._run_live(
+                config, audio_iter, emit, vocabulary=vocabulary, pcm_sink=pcm_sink
+            )
         else:
-            await self._run_batch(config, audio_iter, emit, vocabulary=vocabulary, pcm_sink=pcm_sink)
+            await self._run_both(
+                config, audio_iter, emit, vocabulary=vocabulary, pcm_sink=pcm_sink
+            )
+
+    async def _transcribe_batch(
+        self,
+        pcm_bytes: bytes,
+        config: SessionConfig,
+        vocabulary: tuple[str, ...],
+    ) -> str:
+        """Send one finished recording to gemini-3.5-transcribe and return its transcript."""
+        from google.genai import types
+
+        client = _make_gemini_client(self._api_key)
+        gen_cfg = types.GenerateContentConfig(
+            temperature=0.0,
+            audio_transcription_config=self._build_atc(config, vocabulary),
+        )
+        # The configured timeout covers a short utterance. A long recording takes
+        # proportionally longer to upload and transcribe, and timing out would discard
+        # good audio, so allow one extra second per second of speech.
+        audio_seconds = len(pcm_bytes) / max(1, config.audio_format.bytes_per_second)
+        try:
+            async with asyncio.timeout(self._cfg.timeout_s + audio_seconds):
+                response = await client.aio.models.generate_content(
+                    model=STT_BATCH_MODEL,
+                    contents=[
+                        types.Part.from_bytes(
+                            data=pcm_to_wav_bytes(pcm_bytes, config.audio_format),
+                            mime_type="audio/wav",
+                        )
+                    ],
+                    config=gen_cfg,
+                )
+        finally:
+            await _close_gemini_client(client)
+        return self._extract_batch_text(response)
 
     async def _run_batch(
         self,
@@ -292,8 +362,6 @@ class GoogleGeminiStt:
         vocabulary: tuple[str, ...],
         pcm_sink: bytearray | None,
     ) -> None:
-        from google.genai import types
-
         await emit(make_progress(PHASE_READY))
 
         pcm_buf = bytearray()
@@ -308,25 +376,74 @@ class GoogleGeminiStt:
             return
 
         await emit(make_progress(PHASE_TRANSCRIBING, snippet="Transcribing…"))
+        text = await self._transcribe_batch(bytes(pcm_buf), config, vocabulary)
+        self.final_model = STT_BATCH_MODEL
+        if not text:
+            await emit(make_done(""))
+            return
+        await emit(make_final(text, disposition=DISPOSITION_COMMITTED, segment_index=0))
+        await emit(make_done(text))
 
-        wav_bytes = pcm_to_wav_bytes(bytes(pcm_buf), config.audio_format)
-        client = _make_gemini_client(self._api_key)
-        gen_cfg = types.GenerateContentConfig(
-            temperature=0.0,
-            audio_transcription_config=self._build_atc(config, vocabulary),
-        )
-        model_name = self._cfg.google_model or "gemini-3.5-transcribe"
+    async def _run_both(
+        self,
+        config: SessionConfig,
+        audio_iter: AsyncIterator[bytes],
+        emit: EmitFn,
+        *,
+        vocabulary: tuple[str, ...],
+        pcm_sink: bytearray | None,
+    ) -> None:
+        """Both mode: live model for the preview, batch model for the committed transcript."""
+        pcm_buf = bytearray()
+        live_text = ""
         try:
-            async with asyncio.timeout(self._cfg.timeout_s):
-                response = await client.aio.models.generate_content(
-                    model=model_name,
-                    contents=[types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")],
-                    config=gen_cfg,
-                )
-        finally:
-            await _close_gemini_client(client)
+            live_text = await self._run_live(
+                config,
+                audio_iter,
+                emit,
+                vocabulary=vocabulary,
+                pcm_sink=pcm_buf,
+                commit=False,
+            )
+        except Exception as exc:
+            # The preview is optional; the batch pass below still gets every sample. Myna
+            # shows "loading" until a ready event and speaking may continue for a while yet,
+            # so announce readiness now; a repeat is a no-op if live already got that far.
+            log.warning(
+                "%s preview failed (%s); continuing with %s",
+                STT_LIVE_MODEL,
+                sanitize_error(exc),
+                STT_BATCH_MODEL,
+            )
+            await emit(make_progress(PHASE_READY))
 
-        text = self._extract_batch_text(response)
+        # Live may have stopped reading early, so buffer whatever is still coming in.
+        async for chunk in audio_iter:
+            if chunk:
+                pcm_buf.extend(chunk)
+        if pcm_sink is not None:
+            pcm_sink.extend(pcm_buf)
+
+        if not pcm_buf:
+            await emit(make_done(""))
+            return
+
+        await emit(make_progress(PHASE_TRANSCRIBING, snippet="Transcribing…"))
+        try:
+            text = await self._transcribe_batch(bytes(pcm_buf), config, vocabulary)
+            self.final_model = STT_BATCH_MODEL
+        except Exception as exc:
+            if not live_text:
+                raise
+            log.warning(
+                "%s failed (%s); committing the %s text instead",
+                STT_BATCH_MODEL,
+                sanitize_error(exc),
+                STT_LIVE_MODEL,
+            )
+            text = live_text
+            self.final_model = STT_LIVE_MODEL
+
         if not text:
             await emit(make_done(""))
             return
@@ -341,29 +458,64 @@ class GoogleGeminiStt:
         *,
         vocabulary: tuple[str, ...],
         pcm_sink: bytearray | None,
-    ) -> None:
+        commit: bool = True,
+    ) -> str:
+        """Stream audio to gemini-3.5-transcribe-live and return everything it recognised.
+
+        With ``commit`` (Live mode) the committed segments and the terminal ``done`` are
+        emitted. Without it (the preview half of Both mode) every update goes out as
+        unstable, display-only text carrying all the words heard so far, because Myna
+        inserts committed text and the batch transcript is the utterance's single commit.
+        """
         from google.genai import types
 
         await emit(make_progress(PHASE_PREPARING))
 
+        transcription_cfg = self._build_atc(config, vocabulary)
         live_cfg = types.LiveConnectConfig(
             response_modalities=["TEXT"],
-            input_audio_transcription=self._build_atc(config, vocabulary),
+            input_audio_transcription=transcription_cfg,
         )
+        vocabulary_terms = {
+            term.casefold().strip(" .,!?:;") for term in transcription_cfg.custom_vocabulary or ()
+        }
 
         client = _make_gemini_client(self._api_key)
         committed_segments: list[str] = []
         last_interim = ""
         seg_idx = 0
+        last_preview = ""
+        audible_input = False
         audio_ended = asyncio.Event()
         done_event = asyncio.Event()
         recv_error: list[BaseException] = []
 
-        connect_cm = client.aio.live.connect(
-            model=self._cfg.google_model,
-            config=live_cfg,
-        )
+        def heard_so_far() -> str:
+            return " ".join([*committed_segments, last_interim]).strip()
+
+        async def emit_preview() -> None:
+            nonlocal last_preview
+            text = last_interim if commit else heard_so_far()
+            if not audible_input or text == last_preview:
+                return
+            # A delayed interim can still echo a vocabulary entry after speech starts.
+            # Wait for more context or a confirmed segment before showing that first update.
+            if not last_preview and not committed_segments:
+                fragment = text.casefold().strip(" .,!?:;")
+                if any(
+                    term == fragment or term.startswith(fragment + " ")
+                    for term in vocabulary_terms
+                ):
+                    return
+            last_preview = text
+            await emit(make_final(text, disposition=DISPOSITION_UNSTABLE))
+            await emit(make_progress(PHASE_TRANSCRIBING, snippet=text))
+
         try:
+            connect_cm = client.aio.live.connect(
+                model=STT_LIVE_MODEL,
+                config=live_cfg,
+            )
             async with asyncio.timeout(self._cfg.timeout_s):
                 session = await connect_cm.__aenter__()
         except BaseException:
@@ -374,49 +526,53 @@ class GoogleGeminiStt:
             await emit(make_progress(PHASE_READY))
 
             async def receive_loop() -> None:
-                nonlocal seg_idx, last_interim
+                nonlocal seg_idx, last_interim, last_preview
                 try:
-                    async for message in session.receive():
-                        sc = getattr(message, "server_content", None)
-                        if not sc:
-                            continue
-                        interim = getattr(sc, "interim_input_transcription", None)
-                        if interim and getattr(interim, "text", None):
-                            itxt = str(interim.text).strip()
-                            if itxt:
-                                last_interim = itxt
-                                await emit(
-                                    make_final(
-                                        itxt,
-                                        disposition=DISPOSITION_UNSTABLE,
-                                    )
-                                )
-                                await emit(
-                                    make_progress(
-                                        PHASE_TRANSCRIBING,
-                                        snippet=itxt,
-                                    )
-                                )
-                        final = getattr(sc, "input_transcription", None)
-                        if final and getattr(final, "text", None):
-                            txt = str(final.text).strip()
-                            if txt:
-                                committed_segments.append(txt)
-                                last_interim = ""
-                                await emit(
-                                    make_final(
-                                        txt,
-                                        disposition=DISPOSITION_COMMITTED,
-                                        segment_index=seg_idx,
-                                    )
-                                )
-                                seg_idx += 1
-                        if audio_ended.is_set() and (
-                            getattr(sc, "generation_complete", False)
-                            or getattr(sc, "turn_complete", False)
-                        ):
-                            done_event.set()
+                    # The SDK ends each iterator at a turn boundary. A single
+                    # recording can span multiple turns separated by pauses.
+                    while True:
+                        received = False
+                        async for message in session.receive():
+                            received = True
+                            sc = getattr(message, "server_content", None)
+                            if not sc:
+                                continue
+                            interim = getattr(sc, "interim_input_transcription", None)
+                            if interim and getattr(interim, "text", None):
+                                itxt = str(interim.text).strip()
+                                if itxt:
+                                    last_interim = itxt
+                                    await emit_preview()
+                            final = getattr(sc, "input_transcription", None)
+                            if final and getattr(final, "text", None):
+                                txt = str(final.text).strip()
+                                if txt:
+                                    committed_segments.append(txt)
+                                    last_interim = ""
+                                    if commit:
+                                        await emit(
+                                            make_final(
+                                                txt,
+                                                disposition=DISPOSITION_COMMITTED,
+                                                segment_index=seg_idx,
+                                            )
+                                        )
+                                        seg_idx += 1
+                                        last_preview = ""
+                                    else:
+                                        # A preedit keeps only its latest update, so restate the
+                                        # whole text once the closing words left the interim.
+                                        await emit_preview()
+                            if audio_ended.is_set() and (
+                                getattr(sc, "generation_complete", False)
+                                or getattr(sc, "turn_complete", False)
+                            ):
+                                done_event.set()
+                                return
+                        if audio_ended.is_set():
                             return
+                        if not received:
+                            raise ConnectionError("Google STT stopped receiving during recording")
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -434,6 +590,12 @@ class GoogleGeminiStt:
                         continue
                     if pcm_sink is not None:
                         pcm_sink.extend(chunk)
+                    if not audible_input:
+                        samples = memoryview(chunk)[: len(chunk) - len(chunk) % 2]
+                        audible_input = any(
+                            abs(sample) >= _PREVIEW_PCM_MIN_PEAK
+                            for (sample,) in struct.iter_unpack("<h", samples)
+                        )
                     await session.send_realtime_input(
                         audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={rate}")
                     )
@@ -442,8 +604,12 @@ class GoogleGeminiStt:
                 if recv_error:
                     raise recv_error[0]
                 await session.send_realtime_input(audio_stream_end=True)
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(done_event.wait(), timeout=2.5)
+                if commit:
+                    # Live mode takes its final text from this session, so give Google a
+                    # moment to finish the tail. Both mode commits the batch transcript
+                    # and only needs this text as a fallback, so it does not wait.
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(done_event.wait(), timeout=2.5)
             finally:
                 if not recv_task.done():
                     recv_task.cancel()
@@ -457,43 +623,57 @@ class GoogleGeminiStt:
         if recv_error and not committed_segments and not last_interim:
             raise recv_error[0]
 
+        live_text = heard_so_far()
         if not committed_segments and last_interim:
             committed_segments.append(last_interim)
-            await emit(
-                make_final(
-                    last_interim,
-                    disposition=DISPOSITION_COMMITTED,
-                    segment_index=seg_idx,
+            if commit:
+                await emit(
+                    make_final(
+                        last_interim,
+                        disposition=DISPOSITION_COMMITTED,
+                        segment_index=seg_idx,
+                    )
                 )
-            )
 
-        full_text = " ".join(committed_segments).strip()
-        await emit(make_done(full_text))
+        if commit:
+            await emit(make_done(" ".join(committed_segments).strip()))
+            self.final_model = STT_LIVE_MODEL
+        return live_text
 
 
-async def test_google_stt_connection(api_key: str, model: str) -> tuple[bool, str]:
-    """Quick connectivity & credential check against Gemini v1beta STT API."""
-    if not api_key.strip():
-        return False, "Missing Google Gemini API key"
-    client = _make_gemini_client(api_key.strip())
+async def _test_stt_model(api_key: str, model: str) -> str:
+    """Raise if ``model`` is not reachable with ``api_key``; else return a success line."""
+    from google.genai import types
+
+    client = _make_gemini_client(api_key)
     try:
-        from google.genai import types
-
-        if model == "gemini-3.5-transcribe-live":
+        if model == STT_LIVE_MODEL:
             async with asyncio.timeout(8.0):
                 async with client.aio.live.connect(
-                    model="gemini-3.5-transcribe-live",
+                    model=STT_LIVE_MODEL,
                     config=types.LiveConnectConfig(
                         response_modalities=["TEXT"],
                         input_audio_transcription=types.AudioTranscriptionConfig(),
                     ),
                 ):
                     pass
-            return True, "Connected to gemini-3.5-transcribe-live (v1beta)"
+            return f"Connected to {STT_LIVE_MODEL} (v1beta)"
         async with asyncio.timeout(8.0):
             info = await client.aio.models.get(model=model)
-            return True, f"Model available: {getattr(info, 'name', model)}"
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {sanitize_error(exc)}"
+        return f"{model} available ({getattr(info, 'name', model)})"
     finally:
         await _close_gemini_client(client)
+
+
+async def test_google_stt_connection(api_key: str, mode: str) -> tuple[bool, str]:
+    """Check that every Gemini v1beta STT model an STT mode uses is reachable with ``api_key``."""
+    if not api_key.strip():
+        return False, "Missing Google Gemini API key"
+    try:
+        async with asyncio.timeout(10.0):
+            details = await asyncio.gather(
+                *(_test_stt_model(api_key.strip(), model) for model in stt_models_for_mode(mode))
+            )
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {sanitize_error(exc)}"
+    return True, " · ".join(details)

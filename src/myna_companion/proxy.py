@@ -16,12 +16,20 @@ from typing import Any
 from websockets.asyncio.server import Server, ServerConnection, unix_serve
 from websockets.exceptions import ConnectionClosed
 
-from myna_companion.config import CompanionConfig, RewriteProfile
+from myna_companion.config import (
+    STT_LIVE_MODEL,
+    STT_MODE_BOTH,
+    STT_MODE_LIVE,
+    CompanionConfig,
+    RewriteProfile,
+    stt_engine_label,
+)
 from myna_companion.history import HistoryEntry, HistoryStore
 from myna_companion.llm_rewrite import RewriteEngine
 from myna_companion.paths import PROXY_SOCKET_PATH
 from myna_companion.protocol import (
     DISPOSITION_COMMITTED,
+    DISPOSITION_UNSTABLE,
     INPUT_AUDIO_APPEND,
     INPUT_AUDIO_COMMIT,
     PHASE_PREPARING,
@@ -211,6 +219,22 @@ class MynaBackendProxy:
         use_online, _ = self._should_use_online_stt(cfg)
         return use_online and cfg.stt.fallback_to_local
 
+    @staticmethod
+    def _stt_label(cfg: CompanionConfig, use_online: bool) -> str:
+        return stt_engine_label(cfg.stt.mode) if use_online else "myna-parakeet"
+
+    @staticmethod
+    def _streams_partials(cfg: CompanionConfig, use_online: bool) -> bool:
+        """Whether an utterance carries live partial text, for Myna's ``streaming`` flag.
+
+        Myna turns on its in-field live preview only when the backend reports streaming, so
+        this is true exactly when partials are emitted: Google Live and Both modes, or local
+        Parakeet outside auto-rewrite (auto mode holds Parakeet's progressive commits back).
+        """
+        if use_online:
+            return cfg.stt.mode in (STT_MODE_LIVE, STT_MODE_BOTH)
+        return cfg.rewrite.mode != "auto"
+
     @contextlib.asynccontextmanager
     async def serve(
         self,
@@ -282,10 +306,8 @@ class MynaBackendProxy:
         auto_mode = cfg.rewrite.mode == "auto"
         use_online, _ = self._should_use_online_stt(cfg)
 
-        streaming_adv: bool = False if auto_mode else (
-            cfg.stt.google_model == "gemini-3.5-transcribe-live" if use_online else True
-        )
-        model_label = cfg.stt.google_model if use_online else "myna-parakeet"
+        streaming_adv = self._streams_partials(cfg, use_online)
+        model_label = self._stt_label(cfg, use_online)
 
         with contextlib.suppress(ConnectionClosed):
             await ws.send(
@@ -355,6 +377,7 @@ class MynaBackendProxy:
     ) -> None:
         local_path, local_name = self.resolve_local_provider()
         use_online, _ = self._should_use_online_stt(cfg)
+        streaming = self._streams_partials(cfg, use_online)
 
         caps: dict[str, Any] | None = None
         if local_path is not None:
@@ -364,23 +387,18 @@ class MynaBackendProxy:
                 log.debug("local capabilities query failed: %s", sanitize_error(exc))
 
         if caps is None:
-            streaming_val = (
-                False
-                if auto_mode
-                else (cfg.stt.google_model == "gemini-3.5-transcribe-live" if use_online else True)
-            )
             frame = make_capabilities_frame(
-                models=(cfg.stt.google_model if use_online else "myna-companion",),
-                streaming=streaming_val,
+                models=(stt_engine_label(cfg.stt.mode) if use_online else "myna-companion",),
+                streaming=streaming,
                 runtime={"engine": "myna-companion", "local": local_name},
                 keywords=True,
             )
         else:
             merged = dict(caps)
-            if auto_mode:
-                merged["streaming"] = False
-            elif use_online:
-                merged["streaming"] = cfg.stt.google_model == "gemini-3.5-transcribe-live"
+            # The local backend's own answer only stands when it is the one transcribing
+            # in full; the proxy decides otherwise.
+            if auto_mode or use_online:
+                merged["streaming"] = streaming
             runtime = dict(merged.get("runtime") or {})
             runtime["companion"] = "myna-companion"
             merged["runtime"] = runtime
@@ -463,9 +481,8 @@ class MynaBackendProxy:
         req_model: str | None,
         cfg: CompanionConfig,
     ) -> None:
-        auto_mode = cfg.rewrite.mode == "auto"
         use_online, _ = self._should_use_online_stt(cfg)
-        model_label = req_model or (cfg.stt.google_model if use_online else "myna-parakeet")
+        model_label = req_model or self._stt_label(cfg, use_online)
         active_session_cfg = session_cfg
 
         encoder = Ie115Encoder()
@@ -485,7 +502,7 @@ class MynaBackendProxy:
                 make_session_updated(
                     active_session_cfg,
                     model=model_label,
-                    streaming=False if auto_mode else None,
+                    streaming=self._streams_partials(cfg, use_online),
                     keywords_supported=True,
                 )
             ]
@@ -577,12 +594,13 @@ class MynaBackendProxy:
                         if updated_model:
                             model_label = updated_model
                         cur_cfg = self._get_config()
+                        cur_online, _ = self._should_use_online_stt(cur_cfg)
                         await send_locked(
                             lambda: [
                                 make_session_updated(
                                     active_session_cfg,
                                     model=model_label,
-                                    streaming=False if cur_cfg.rewrite.mode == "auto" else None,
+                                    streaming=self._streams_partials(cur_cfg, cur_online),
                                     keywords_supported=True,
                                 )
                             ]
@@ -669,7 +687,7 @@ class MynaBackendProxy:
         error_box: list[dict[str, Any]] = []
         any_committed = False
         online_attempt_active = use_online
-        active_engine = cfg.stt.google_model if use_online else local_name
+        active_engine = stt_engine_label(cfg.stt.mode) if use_online else local_name
         log.info(
             "Starting %s session (engine=%s, rewrite_mode=%s, rate=%dHz)",
             dialect,
@@ -688,7 +706,9 @@ class MynaBackendProxy:
                 if disp == DISPOSITION_COMMITTED and txt:
                     any_committed = True
                     committed_segments.append(txt)
-                if not auto_mode:
+                # Auto mode holds back everything Myna could insert until the rewrite is
+                # ready. Unstable partials are display-only on the client, so they pass.
+                if not auto_mode or disp == DISPOSITION_UNSTABLE:
                     await emit_event(event_frame)
             elif ev == "transcription.done":
                 done_text_box.append(str(data.get("text") or ""))
@@ -732,6 +752,12 @@ class MynaBackendProxy:
                         collect_or_forward,
                         vocabulary=extra_vocab,
                     )
+                    if (
+                        cfg.stt.mode == STT_MODE_BOTH
+                        and getattr(stt, "final_model", None) == STT_LIVE_MODEL
+                    ):
+                        # Both mode commits the batch transcript unless batch failed.
+                        active_engine = f"{active_engine} (batch failed)"
                     if error_box and not any_committed and cfg.stt.fallback_to_local and local_path:
                         raise RuntimeError(
                             str(error_box[-1].get("data", {}).get("message", "STT error"))

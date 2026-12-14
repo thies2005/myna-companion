@@ -25,7 +25,7 @@ gi.require_version("Notify", "0.7")
 from gi.repository import Gio, GLib, Notify  # noqa: E402
 
 from myna_companion import APP_ID, APP_NAME
-from myna_companion.config import CompanionConfig, load_config
+from myna_companion.config import CompanionConfig, load_config, stt_models_for_mode
 from myna_companion.history import HistoryEntry, HistoryStore
 from myna_companion.injector import TextReplacer, read_primary_selection
 from myna_companion.llm_rewrite import RewriteEngine
@@ -601,7 +601,7 @@ class CompanionDaemon:
 
         if action == "test_stt":
             api_key = await asyncio.to_thread(get_secret, SERVICE_GOOGLE)
-            ok, detail = await test_google_stt_connection(api_key, self.cfg.stt.google_model)
+            ok, detail = await test_google_stt_connection(api_key, self.cfg.stt.mode)
             return {"ok": ok, "detail": detail}
 
         if action == "status":
@@ -618,7 +618,9 @@ class CompanionDaemon:
                 "active_profile_name": self.cfg.active_profile().name,
                 "online_stt_enabled": self.cfg.stt.online_enabled,
                 "online_stt_active": self.cfg.stt.online_enabled and google_key,
-                "google_stt_model": self.cfg.stt.google_model,
+                "stt_mode": self.cfg.stt.mode,
+                "google_stt_model": stt_models_for_mode(self.cfg.stt.mode)[0],
+                "google_stt_models": list(stt_models_for_mode(self.cfg.stt.mode)),
                 "llm_provider": self.cfg.llm.provider,
                 "llm_model": (
                     self.cfg.llm.google_model

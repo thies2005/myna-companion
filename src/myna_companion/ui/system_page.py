@@ -9,8 +9,9 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gtk, Pango  # noqa: E402
 
+from myna_companion import microphone
 from myna_companion import system_integration as sysint
 from myna_companion.config import INJECT_METHODS
 from myna_companion.ui import make_action_row, make_combo_row
@@ -29,6 +30,56 @@ class SystemPage(Adw.PreferencesPage):
         self._syncing = True
         self._proxy_busy = False
         self._shortcut_busy = False
+
+        # 0. Microphone selection & input level test
+        mic_group = Adw.PreferencesGroup(
+            title="Microphone",
+            description="Apply restarts Myna with the selected input.",
+        )
+        mic_actions = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        refresh_mics = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh microphones")
+        refresh_mics.update_property([Gtk.AccessibleProperty.LABEL], ["Refresh microphones"])
+        refresh_mics.connect("clicked", lambda _b: self._refresh_microphones())
+        mic_actions.append(refresh_mics)
+        self._mic_apply = Gtk.Button(label="Apply")
+        self._mic_apply.connect("clicked", self._on_apply_mic)
+        mic_actions.append(self._mic_apply)
+        mic_group.set_header_suffix(mic_actions)
+        self.add(mic_group)
+
+        self._applied_mic = microphone.preferred_microphone()
+        self._mic_names = [""]
+        self._mic_labels = {"": "System default"}
+        self._default_mic = ""
+        self._mic_busy = False
+        self._mic_refreshing = False
+        self._mic_row = make_combo_row(
+            "Preferred microphone", model=Gtk.StringList.new(["System default"])
+        )
+        # Give long hardware names room to wrap in the selected value and menu.
+        mic_factory = Gtk.SignalListItemFactory()
+
+        def setup_mic_label(_factory: Gtk.SignalListItemFactory, item: Gtk.ListItem) -> None:
+            item.set_child(
+                Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=32)
+            )
+
+        def bind_mic_label(_factory: Gtk.SignalListItemFactory, item: Gtk.ListItem) -> None:
+            item.get_child().set_text(item.get_item().get_string())
+
+        mic_factory.connect("setup", setup_mic_label)
+        mic_factory.connect("bind", bind_mic_label)
+        self._mic_row.set_factory(mic_factory)
+        self._mic_row.connect("notify::selected", self._on_mic_selected)
+        mic_group.add(self._mic_row)
+
+        self._mic_test = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        self._mic_test.connect("clicked", self._on_test_mic)
+        self._mic_test_row = make_action_row(
+            "Input test", "Speak during the three-second input level test."
+        )
+        self._mic_test_row.add_suffix(self._mic_test)
+        mic_group.add(self._mic_test_row)
 
         # 1. Myna integration (update-safe)
         integ_group = Adw.PreferencesGroup(
@@ -143,6 +194,7 @@ class SystemPage(Adw.PreferencesPage):
         self.refresh_all()
 
     def refresh_all(self) -> None:
+        self._refresh_microphones()
         # Snapshot daemon status on the GTK main thread before passing to worker thread.
         status_snapshot = dict(self._win._last_status) if self._win._last_status else None
 
@@ -197,6 +249,131 @@ class SystemPage(Adw.PreferencesPage):
             self._shortcut_btn.set_label("Restore stock" if kb.hooked else "Hook shortcut")
 
         self._diag_view.get_buffer().set_text(report)
+        return False
+
+    def _refresh_microphones(self) -> None:
+        if self._mic_refreshing:
+            return
+        self._mic_refreshing = True
+        self._update_mic_controls()
+
+        def worker() -> None:
+            try:
+                mics = microphone.list_microphones()
+                default = microphone.default_microphone_name() if mics else ""
+            except Exception as exc:
+                GLib.idle_add(self._finish_mic_refresh_error, str(exc))
+            else:
+                GLib.idle_add(self._set_microphones, mics, default)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_microphones(self, mics: list[microphone.Microphone], default: str) -> bool:
+        if getattr(self._win, "_closed", False):
+            return False
+        selected = self._selected_mic() if len(self._mic_names) > 1 else self._applied_mic
+        labels = {"": "System default"}
+        for mic in mics:
+            labels[mic.name] = f"{mic.description} (muted)" if mic.muted else mic.description
+        if self._applied_mic not in labels:
+            labels[self._applied_mic] = f"{self._applied_mic} (disconnected)"
+        self._mic_labels = labels
+        self._default_mic = default
+        self._mic_names = names = list(labels)
+        self._mic_row.set_model(Gtk.StringList.new(list(labels.values())))
+        self._mic_row.set_selected(
+            names.index(selected) if selected in names else names.index(self._applied_mic)
+        )
+        self._mic_refreshing = False
+        self._update_mic_status()
+        self._update_mic_controls()
+        return False
+
+    def _finish_mic_refresh_error(self, error: str) -> bool:
+        if getattr(self._win, "_closed", False):
+            return False
+        self._mic_refreshing = False
+        self._mic_row.set_subtitle(f"Could not refresh microphones: {error}")
+        self._update_mic_controls()
+        return False
+
+    def _update_mic_status(self) -> None:
+        label = self._mic_labels.get(self._applied_mic, self._applied_mic)
+        if not self._applied_mic:
+            if self._default_mic in self._mic_labels and self._default_mic:
+                label = f"{label} · {self._mic_labels[self._default_mic]}"
+            else:
+                label = f"{label} · No microphone available"
+        self._mic_row.set_subtitle(f"Applied: {label}")
+
+    def _selected_mic(self) -> str:
+        index = self._mic_row.get_selected()
+        return self._mic_names[index] if index < len(self._mic_names) else ""
+
+    def _update_mic_controls(self) -> None:
+        ready = not (self._mic_busy or self._mic_refreshing)
+        self._mic_row.set_sensitive(ready)
+        self._mic_apply.set_sensitive(ready and self._selected_mic() != self._applied_mic)
+        self._mic_test.set_sensitive(ready)
+
+    def _on_mic_selected(self, *_args: Any) -> None:
+        self._update_mic_controls()
+        if not (self._mic_busy or self._mic_refreshing):
+            self._mic_test_row.set_subtitle("Speak during the three-second input level test.")
+
+    def _on_apply_mic(self, _btn: Gtk.Button) -> None:
+        if self._mic_busy:
+            return
+        selected = self._selected_mic()
+        self._mic_busy = True
+        self._update_mic_controls()
+
+        def worker() -> None:
+            try:
+                microphone.apply_microphone(selected)
+            except Exception as exc:
+                GLib.idle_add(self._finish_apply_mic, selected, str(exc))
+            else:
+                GLib.idle_add(self._finish_apply_mic, selected)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_apply_mic(self, selected: str, error: str = "") -> bool:
+        self._mic_busy = False
+        if getattr(self._win, "_closed", False):
+            return False
+        if error:
+            self._win.show_toast(f"Could not apply microphone: {error}", timeout=6)
+        else:
+            self._applied_mic = selected
+            self._update_mic_status()
+            self._win.show_toast("Myna microphone updated")
+        self._update_mic_controls()
+        return False
+
+    def _on_test_mic(self, _btn: Gtk.Button) -> None:
+        if self._mic_busy:
+            return
+        selected = self._selected_mic()
+        self._mic_busy = True
+        self._update_mic_controls()
+        self._mic_test_row.set_subtitle("Speak now…")
+
+        def worker() -> None:
+            try:
+                result = microphone.test_microphone(selected)
+            except Exception as exc:
+                result = f"Input test failed: {exc}"
+            GLib.idle_add(self._finish_mic_test, result)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_mic_test(self, result: str) -> bool:
+        self._mic_busy = False
+        if getattr(self._win, "_closed", False):
+            return False
+        self._mic_test_row.set_subtitle(result)
+        self._update_mic_controls()
         return False
 
     def _on_toggle_proxy(self, _btn: Gtk.Button) -> None:

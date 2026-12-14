@@ -16,11 +16,22 @@ from myna_companion.security_utils import ensure_private_dir, validate_openai_ba
 log = logging.getLogger(__name__)
 
 REWRITE_MODES = ("double_tap", "auto", "off")
-STT_GOOGLE_MODELS = (
-    "gemini-3.5-transcribe-live",
-    "gemini-3.5-transcribe",
-)
+
+# Google STT modes: which Gemini transcription model(s) handle an utterance.
+#   live  - the live model streams partials while you speak and its result is the final text
+#   batch - the batch model transcribes the whole recording once you stop; no live partials
+#   both  - live partials while you speak, final text from the batch model
+STT_MODE_LIVE = "live"
+STT_MODE_BATCH = "batch"
+STT_MODE_BOTH = "both"
+STT_MODES = (STT_MODE_LIVE, STT_MODE_BATCH, STT_MODE_BOTH)
+
+# Gemini 3.5 Transcribe ships as exactly one streaming and one request/response model.
+STT_LIVE_MODEL = "gemini-3.5-transcribe-live"
+STT_BATCH_MODEL = "gemini-3.5-transcribe"
+
 LLM_PROVIDERS = ("google", "openai_compat")
+DEFAULT_LLM_GOOGLE_MODEL = "gemini-3.5-flash-lite"
 TTS_GOOGLE_MODELS = (
     "gemini-3.8-flash-tts",
     "gemini-3.8-flash-lite-tts",
@@ -34,6 +45,22 @@ OPENAI_COMPAT_PRESETS: list[tuple[str, str, str]] = [
     ("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
     ("Local Ollama", "http://127.0.0.1:11434/v1", "qwen2.5:7b"),
 ]
+
+
+def stt_models_for_mode(mode: str) -> tuple[str, ...]:
+    """The Google STT models an STT mode sends audio to, in the order they are used."""
+    if mode == STT_MODE_LIVE:
+        return (STT_LIVE_MODEL,)
+    if mode == STT_MODE_BATCH:
+        return (STT_BATCH_MODEL,)
+    return (STT_LIVE_MODEL, STT_BATCH_MODEL)
+
+
+def stt_engine_label(mode: str) -> str:
+    """Short engine name for history and status entries produced by an STT mode."""
+    if mode in (STT_MODE_LIVE, STT_MODE_BATCH):
+        return stt_models_for_mode(mode)[0]
+    return f"{STT_LIVE_MODEL}+batch"
 
 
 @dataclass
@@ -120,7 +147,7 @@ class RewriteConfig:
 @dataclass
 class SttConfig:
     online_enabled: bool = True
-    google_model: str = "gemini-3.5-transcribe-live"
+    mode: str = STT_MODE_BOTH  # "live" | "batch" | "both"
     fallback_to_local: bool = True
     timeout_s: float = 12.0
     smart_cleanup: bool = True
@@ -130,7 +157,7 @@ class SttConfig:
 @dataclass
 class LlmConfig:
     provider: str = "google"  # "google" | "openai_compat"
-    google_model: str = "gemini-2.5-flash"
+    google_model: str = DEFAULT_LLM_GOOGLE_MODEL
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"
     temperature: float = 0.2
@@ -221,8 +248,8 @@ def _validate_config(cfg: CompanionConfig) -> CompanionConfig:
     if cfg.rewrite.inject_method not in INJECT_METHODS:
         cfg.rewrite.inject_method = "ibus"
 
-    if cfg.stt.google_model not in STT_GOOGLE_MODELS:
-        cfg.stt.google_model = STT_GOOGLE_MODELS[0]
+    if cfg.stt.mode not in STT_MODES:
+        cfg.stt.mode = STT_MODE_BOTH
     cfg.stt.timeout_s = max(2.0, min(60.0, cfg.stt.timeout_s))
 
     if cfg.llm.provider not in LLM_PROVIDERS:
@@ -248,6 +275,16 @@ def _validate_config(cfg: CompanionConfig) -> CompanionConfig:
     if not any(p.id == cfg.rewrite.active_profile_id for p in cfg.profiles):
         cfg.rewrite.active_profile_id = cfg.profiles[0].id
     return cfg
+
+
+def _migrate_stt_section(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Preserve the model selected before the mode setting was introduced."""
+    if not isinstance(raw, dict) or "mode" in raw:
+        return raw
+    legacy_model = raw.get("google_model")
+    if legacy_model not in (STT_LIVE_MODEL, STT_BATCH_MODEL):
+        return raw
+    return {**raw, "mode": STT_MODE_BATCH if legacy_model == STT_BATCH_MODEL else STT_MODE_LIVE}
 
 
 def load_config(path: Path = CONFIG_PATH) -> CompanionConfig:
@@ -284,7 +321,7 @@ def load_config(path: Path = CONFIG_PATH) -> CompanionConfig:
 
     cfg = CompanionConfig(
         rewrite=_merge_dataclass(RewriteConfig, raw.get("rewrite")),
-        stt=_merge_dataclass(SttConfig, raw.get("stt")),
+        stt=_merge_dataclass(SttConfig, _migrate_stt_section(raw.get("stt"))),
         llm=_merge_dataclass(LlmConfig, raw.get("llm")),
         tts=_merge_dataclass(TtsConfig, raw.get("tts")),
         history=_merge_dataclass(HistoryConfig, raw.get("history")),

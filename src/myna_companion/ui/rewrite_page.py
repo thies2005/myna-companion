@@ -296,6 +296,16 @@ class RewritePage(Adw.PreferencesPage):
             f"Connected · Myna {myna_state} · Last STT: {engine}"
         )
 
+    def sync_trigger_mode(self) -> None:
+        buttons = {"double_tap": self._btn_double, "auto": self._btn_auto, "off": self._btn_off}
+        self._syncing = True
+        try:
+            buttons[self._win.cfg.rewrite.mode].set_active(True)
+        finally:
+            self._syncing = False
+        self._refresh_banner()
+        self._update_mode_sensitivity()
+
     def _on_mode_toggled(self, btn: Gtk.ToggleButton, mode_val: str) -> None:
         if self._syncing or not btn.get_active():
             return

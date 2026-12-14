@@ -18,6 +18,7 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio  # noqa: E402
 
 from myna_companion import APP_ID, __version__
+from myna_companion.microphone import preferred_microphone
 from myna_companion.paths import (
     COMPANION_SERVICE_PATH,
     COMPANION_SOCKET_PATH,
@@ -29,6 +30,7 @@ from myna_companion.paths import (
     MYNA_DEFAULT_KEYBINDING_ID,
     MYNA_DROPIN_DIR,
     MYNA_DROPIN_PATH,
+    MYNA_MICROPHONE_DROPIN_PATH,
     PROXY_SOCKET_PATH,
     STATE_PATH,
 )
@@ -380,6 +382,7 @@ def uninstall_all() -> None:
     )
     for path in (
         MYNA_DROPIN_PATH,
+        MYNA_MICROPHONE_DROPIN_PATH,
         COMPANION_SERVICE_PATH,
         COMPANION_SOCKET_PATH,
         LOCAL_APPLICATIONS_DIR / f"{APP_ID}.desktop",
@@ -449,6 +452,7 @@ def collect_diagnostics(daemon_status: dict[str, Any] | None = None) -> str:
         f"  ydotool:               {shutil.which('ydotool') or 'missing'}",
         f"  wl-copy / wl-paste:    {shutil.which('wl-copy') or 'missing'}",
         f"  pw-play:               {shutil.which('pw-play') or 'missing'}",
+        f"  Preferred microphone:  {preferred_microphone() or 'system default'}",
     ]
     if shortcut:
         lines.extend(

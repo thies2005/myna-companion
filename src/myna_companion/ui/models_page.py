@@ -12,12 +12,19 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
 from myna_companion.config import (
+    DEFAULT_LLM_GOOGLE_MODEL,
     LLM_PROVIDERS,
     OPENAI_COMPAT_PRESETS,
-    STT_GOOGLE_MODELS,
+    STT_BATCH_MODEL,
+    STT_LIVE_MODEL,
+    STT_MODES,
+    STT_MODE_BATCH,
+    STT_MODE_BOTH,
+    STT_MODE_LIVE,
     TTS_GOOGLE_MODELS,
     TTS_VOICES,
 )
+from myna_companion.pricing import format_usd_per_minute
 from myna_companion.secrets import (
     SERVICE_GOOGLE,
     SERVICE_OPENAI,
@@ -28,10 +35,27 @@ from myna_companion.secrets import (
 )
 from myna_companion.security_utils import validate_openai_base_url
 from myna_companion.stt_providers import discover_local_provider_socket
-from myna_companion.ui import make_action_row
+from myna_companion.ui import ChoiceItem, make_action_row, make_choice_combo_row
 
 if TYPE_CHECKING:
     from myna_companion.ui.window import MainWindow
+
+# In STT_MODES order.
+_STT_MODE_CHOICES: dict[str, tuple[str, str]] = {
+    STT_MODE_LIVE: (
+        "Live",
+        f"{STT_LIVE_MODEL} · words appear as you speak and the result is ready when you stop",
+    ),
+    STT_MODE_BATCH: (
+        "Batch at the end",
+        f"{STT_BATCH_MODEL} · no live words; the whole recording is transcribed once you stop",
+    ),
+    STT_MODE_BOTH: (
+        "Both",
+        f"{STT_LIVE_MODEL} + {STT_BATCH_MODEL} · live words while you speak, final text from "
+        "the batch model",
+    ),
+}
 
 
 def _matching_preset_index(base_url: str, model: str) -> int:
@@ -62,6 +86,16 @@ class ModelsPage(Adw.PreferencesPage):
         )
         self.add(stt_group)
 
+        local_rewrite_row = make_action_row(
+            "Local transcription + AI rewrite",
+            "Dictate with Parakeet and use your configured model to rewrite the transcript.",
+        )
+        local_rewrite_button = Gtk.Button(label="Use preset", valign=Gtk.Align.CENTER)
+        local_rewrite_button.connect("clicked", self._on_local_rewrite_preset)
+        local_rewrite_row.add_suffix(local_rewrite_button)
+        local_rewrite_row.set_activatable_widget(local_rewrite_button)
+        stt_group.add(local_rewrite_row)
+
         self._online_stt_switch = Adw.SwitchRow(
             title="Use Google Gemini STT when online",
             subtitle="Streams audio to Google Gemini STT with your Myna vocabulary; local fallback if unreachable",
@@ -70,19 +104,22 @@ class ModelsPage(Adw.PreferencesPage):
         self._online_stt_switch.connect("notify::active", self._on_stt_changed)
         stt_group.add(self._online_stt_switch)
 
-        stt_model_store = Gtk.StringList.new(list(STT_GOOGLE_MODELS))
-        self._stt_model_row = Adw.ComboRow(
-            title="Google STT model",
-            subtitle="Live streams partial words · Batch transcribes once you stop speaking",
-            model=stt_model_store,
+        self._stt_mode_row = make_choice_combo_row(
+            "Google STT mode",
+            "How Google transcribes your speech. Estimated paid-tier cost per minute of dictation.",
+            choices=[
+                ChoiceItem(
+                    title=_STT_MODE_CHOICES[mode][0],
+                    subtitle=f"{_STT_MODE_CHOICES[mode][1]} · {format_usd_per_minute(mode)}",
+                )
+                for mode in STT_MODES
+            ],
         )
-        self._stt_model_row.set_selected(
-            STT_GOOGLE_MODELS.index(win.cfg.stt.google_model)
-            if win.cfg.stt.google_model in STT_GOOGLE_MODELS
-            else 0
+        self._stt_mode_row.set_selected(
+            STT_MODES.index(win.cfg.stt.mode) if win.cfg.stt.mode in STT_MODES else 0
         )
-        self._stt_model_row.connect("notify::selected", self._on_stt_changed)
-        stt_group.add(self._stt_model_row)
+        self._stt_mode_row.connect("notify::selected", self._on_stt_changed)
+        stt_group.add(self._stt_mode_row)
 
         self._smart_cleanup_switch = Adw.SwitchRow(
             title="Smart disfluency cleanup in STT",
@@ -127,7 +164,7 @@ class ModelsPage(Adw.PreferencesPage):
         llm_group.add(self._llm_provider_row)
 
         self._google_llm_entry = Adw.EntryRow(
-            title="Google Gemini rewrite model",
+            title=f"Google Gemini rewrite model (default: {DEFAULT_LLM_GOOGLE_MODEL})",
             text=win.cfg.llm.google_model,
         )
         self._google_llm_entry.set_show_apply_button(True)
@@ -353,10 +390,8 @@ class ModelsPage(Adw.PreferencesPage):
         self._syncing = True
         try:
             self._online_stt_switch.set_active(cfg.stt.online_enabled)
-            self._stt_model_row.set_selected(
-                STT_GOOGLE_MODELS.index(cfg.stt.google_model)
-                if cfg.stt.google_model in STT_GOOGLE_MODELS
-                else 0
+            self._stt_mode_row.set_selected(
+                STT_MODES.index(cfg.stt.mode) if cfg.stt.mode in STT_MODES else 0
             )
             self._smart_cleanup_switch.set_active(cfg.stt.smart_cleanup)
             self._fallback_switch.set_active(cfg.stt.fallback_to_local)
@@ -405,9 +440,26 @@ class ModelsPage(Adw.PreferencesPage):
         self._openai_url_entry.set_visible(not is_google)
         self._openai_model_entry.set_visible(not is_google)
 
+    def _on_local_rewrite_preset(self, _button: Gtk.Button) -> None:
+        cfg = self._win.cfg
+        cfg.stt.online_enabled = False
+        cfg.tts.auto_speak_rewritten = False
+        if cfg.rewrite.mode == "off":
+            cfg.rewrite.mode = "auto"
+            self._win.rewrite_page.sync_trigger_mode()
+
+        self._syncing = True
+        try:
+            self._online_stt_switch.set_active(False)
+            self._tts_autospeak_switch.set_active(False)
+        finally:
+            self._syncing = False
+        self._update_control_sensitivity()
+        self._win.save_and_reload(notify_toast=True)
+
     def _update_control_sensitivity(self) -> None:
         online_stt = self._online_stt_switch.get_active()
-        self._stt_model_row.set_sensitive(online_stt)
+        self._stt_mode_row.set_sensitive(online_stt)
         self._smart_cleanup_switch.set_sensitive(online_stt)
         self._fallback_switch.set_sensitive(online_stt)
 
@@ -422,9 +474,9 @@ class ModelsPage(Adw.PreferencesPage):
         if self._syncing:
             return
         self._win.cfg.stt.online_enabled = self._online_stt_switch.get_active()
-        sel = self._stt_model_row.get_selected()
-        if 0 <= sel < len(STT_GOOGLE_MODELS):
-            self._win.cfg.stt.google_model = STT_GOOGLE_MODELS[sel]
+        sel = self._stt_mode_row.get_selected()
+        if 0 <= sel < len(STT_MODES):
+            self._win.cfg.stt.mode = STT_MODES[sel]
         self._win.cfg.stt.smart_cleanup = self._smart_cleanup_switch.get_active()
         self._win.cfg.stt.fallback_to_local = self._fallback_switch.get_active()
         self._update_control_sensitivity()

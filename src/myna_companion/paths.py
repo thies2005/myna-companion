@@ -55,6 +55,7 @@ LOCAL_ICON_DIR = xdg_data_home() / "icons" / "hicolor" / "scalable" / "apps"
 SYSTEMD_USER_DIR = xdg_config_home() / "systemd" / "user"
 MYNA_DROPIN_DIR = SYSTEMD_USER_DIR / "snap.myna.myna.service.d"
 MYNA_DROPIN_PATH = MYNA_DROPIN_DIR / "companion.conf"
+MYNA_MICROPHONE_DROPIN_PATH = MYNA_DROPIN_DIR / "companion-microphone.conf"
 COMPANION_SERVICE_PATH = SYSTEMD_USER_DIR / "myna-companion.service"
 COMPANION_SOCKET_PATH = SYSTEMD_USER_DIR / "myna-companion.socket"
 
