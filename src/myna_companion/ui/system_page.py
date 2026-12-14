@@ -27,6 +27,8 @@ class SystemPage(Adw.PreferencesPage):
         )
         self._win = win
         self._syncing = True
+        self._proxy_busy = False
+        self._shortcut_busy = False
 
         # 1. Myna integration (update-safe)
         integ_group = Adw.PreferencesGroup(
@@ -35,10 +37,9 @@ class SystemPage(Adw.PreferencesPage):
         )
         self.add(integ_group)
 
-        pkgs = sysint.get_system_packages_summary()
         self._pkg_row = make_action_row(
             "Upstream Myna packages",
-            f"myna-config {pkgs['myna_config_deb']} · myna & myna-parakeet snaps untouched",
+            "Checking installed packages…",
         )
         open_myna_btn = Gtk.Button(label="Myna Settings", valign=Gtk.Align.CENTER)
         open_myna_btn.connect("clicked", lambda _b: win.launch_myna_config())
@@ -49,7 +50,7 @@ class SystemPage(Adw.PreferencesPage):
         self._proxy_btn.connect("clicked", self._on_toggle_proxy)
         self._proxy_row = make_action_row(
             "Backend socket proxy",
-            "Routes Myna via MYNA_BACKEND_SOCKET user systemd drop-in",
+            "Inspecting systemd drop-in…",
         )
         self._proxy_row.add_suffix(self._proxy_btn)
         integ_group.add(self._proxy_row)
@@ -91,8 +92,10 @@ class SystemPage(Adw.PreferencesPage):
         # 3. Diagnostics viewer (mirrors myna-config DiagnosticsPage)
         diag_hdr = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
         refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh")
+        refresh_btn.update_property([Gtk.AccessibleProperty.LABEL], ["Refresh diagnostics"])
         refresh_btn.connect("clicked", lambda _b: self.refresh_all())
         copy_btn = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy diagnostics")
+        copy_btn.update_property([Gtk.AccessibleProperty.LABEL], ["Copy diagnostics"])
         copy_btn.connect("clicked", self._on_copy_diag)
         diag_hdr.append(refresh_btn)
         diag_hdr.append(copy_btn)
@@ -114,6 +117,9 @@ class SystemPage(Adw.PreferencesPage):
             left_margin=10,
             right_margin=10,
         )
+        self._diag_view.update_property(
+            [Gtk.AccessibleProperty.LABEL], ["System diagnostics output"]
+        )
         scrolled = Gtk.ScrolledWindow(min_content_height=220)
         scrolled.set_child(self._diag_view)
         frame.set_child(scrolled)
@@ -122,67 +128,146 @@ class SystemPage(Adw.PreferencesPage):
         self._syncing = False
         self.refresh_all()
 
+    def sync_from_config(self) -> None:
+        cfg = self._win.cfg
+        self._syncing = True
+        try:
+            self._inject_row.set_selected(
+                INJECT_METHODS.index(cfg.rewrite.inject_method)
+                if cfg.rewrite.inject_method in INJECT_METHODS
+                else 0
+            )
+            self._delay_row.set_value(cfg.rewrite.backspace_delay_ms)
+        finally:
+            self._syncing = False
+        self.refresh_all()
+
     def refresh_all(self) -> None:
-        proxy_on = sysint.is_proxy_dropin_enabled()
+        # Snapshot daemon status on the GTK main thread before passing to worker thread.
+        status_snapshot = dict(self._win._last_status) if self._win._last_status else None
+
+        def worker() -> None:
+            try:
+                pkgs = sysint.get_system_packages_summary()
+            except Exception:
+                pkgs = {"myna_config_deb": "unknown"}
+            try:
+                proxy_on = sysint.is_proxy_dropin_enabled()
+            except Exception:
+                proxy_on = False
+            try:
+                kb = sysint.get_shortcut_status()
+            except Exception:
+                kb = None
+            try:
+                report = sysint.collect_diagnostics(status_snapshot)
+            except Exception as exc:
+                report = f"Diagnostics error: {exc}"
+            GLib.idle_add(self._apply_refresh, pkgs, proxy_on, kb, report)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_refresh(
+        self,
+        pkgs: dict[str, Any],
+        proxy_on: bool,
+        kb: Any,
+        report: str,
+    ) -> bool:
+        if getattr(self._win, "_closed", False):
+            return False
+        self._pkg_row.set_subtitle(
+            f"myna-config {pkgs.get('myna_config_deb', 'unknown')} · myna & myna-parakeet snaps untouched"
+        )
         self._proxy_row.set_subtitle(
             "Active via MYNA_BACKEND_SOCKET user systemd drop-in"
             if proxy_on
             else "Bypassed — Myna connects directly to local provider"
         )
         self._proxy_btn.set_label("Bypass" if proxy_on else "Enable proxy")
+        self._proxy_btn.set_sensitive(not self._proxy_busy)
 
-        kb = sysint.get_shortcut_status()
         if kb is None:
             self._shortcut_row.set_subtitle("No Myna GNOME custom keybinding found")
             self._shortcut_btn.set_sensitive(False)
         else:
-            self._shortcut_btn.set_sensitive(True)
+            self._shortcut_btn.set_sensitive(not self._shortcut_busy)
             state_lbl = "Hooked (double-tap ready)" if kb.hooked else "Stock Myna"
             self._shortcut_row.set_subtitle(f"{kb.binding} · {state_lbl}")
             self._shortcut_btn.set_label("Restore stock" if kb.hooked else "Hook shortcut")
 
-        def worker() -> None:
-            report = sysint.collect_diagnostics(self._win._last_status or None)
-            GLib.idle_add(self._set_diag_text, report)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _set_diag_text(self, text: str) -> bool:
-        self._diag_view.get_buffer().set_text(text)
+        self._diag_view.get_buffer().set_text(report)
         return False
 
     def _on_toggle_proxy(self, _btn: Gtk.Button) -> None:
-        enable = not sysint.is_proxy_dropin_enabled()
+        if self._proxy_busy:
+            return
+        self._proxy_busy = True
+        self._proxy_btn.set_sensitive(False)
 
         def worker() -> None:
-            if enable:
-                sysint.enable_proxy_dropin()
-                msg = "Companion proxy enabled"
-            else:
-                sysint.bypass_proxy_dropin()
-                msg = "Companion proxy bypassed"
-            GLib.idle_add(self._win.show_toast, msg)
-            GLib.idle_add(self.refresh_all)
-            GLib.idle_add(self._win.refresh_status)
+            try:
+                enable = not sysint.is_proxy_dropin_enabled()
+                if enable:
+                    sysint.enable_proxy_dropin()
+                    msg = "Companion proxy enabled"
+                else:
+                    sysint.bypass_proxy_dropin()
+                    msg = "Companion proxy bypassed"
+            except Exception as exc:
+                msg = f"Proxy toggle failed: {exc}"
+
+            def done() -> bool:
+                self._proxy_busy = False
+                if getattr(self._win, "_closed", False):
+                    return False
+                self._win.show_toast(msg)
+                self.refresh_all()
+                self._win.refresh_status()
+                return False
+
+            GLib.idle_add(done)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_toggle_shortcut(self, _btn: Gtk.Button) -> None:
-        kb = sysint.get_shortcut_status()
-        if kb is None:
+        if self._shortcut_busy:
             return
-        if kb.hooked:
-            sysint.restore_gnome_shortcut()
-            self._win.show_toast("Restored stock Myna shortcut")
-        else:
-            sysint.hook_gnome_shortcut()
-            self._win.show_toast("Hooked GNOME shortcut to Myna Companion")
-        self.refresh_all()
+        self._shortcut_busy = True
+        self._shortcut_btn.set_sensitive(False)
+
+        def worker() -> None:
+            try:
+                kb = sysint.get_shortcut_status()
+                if kb is None:
+                    msg = "No Myna GNOME custom keybinding found"
+                elif kb.hooked:
+                    sysint.restore_gnome_shortcut()
+                    msg = "Restored stock Myna shortcut"
+                else:
+                    sysint.hook_gnome_shortcut()
+                    msg = "Hooked GNOME shortcut to Myna Companion"
+            except Exception as exc:
+                msg = f"Shortcut toggle failed: {exc}"
+
+            def done() -> bool:
+                self._shortcut_busy = False
+                if getattr(self._win, "_closed", False):
+                    return False
+                self._win.show_toast(msg)
+                self.refresh_all()
+                return False
+
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_inject_changed(self, *_args: Any) -> None:
         if self._syncing:
             return
-        self._win.cfg.rewrite.inject_method = INJECT_METHODS[self._inject_row.get_selected()]
+        sel = self._inject_row.get_selected()
+        if 0 <= sel < len(INJECT_METHODS):
+            self._win.cfg.rewrite.inject_method = INJECT_METHODS[sel]
         self._win.cfg.rewrite.backspace_delay_ms = int(self._delay_row.get_value())
         self._win.save_and_reload()
 

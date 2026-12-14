@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
 import threading
@@ -17,11 +18,14 @@ from myna_companion import APP_ID, APP_NAME, __version__
 from myna_companion.config import CompanionConfig, load_config, save_config
 from myna_companion.history import HistoryStore
 from myna_companion.paths import CONFIG_DIR
+from myna_companion.security_utils import ensure_private_dir
 from myna_companion.trigger import call_daemon
 from myna_companion.ui.history_page import HistoryPage
 from myna_companion.ui.models_page import ModelsPage
 from myna_companion.ui.rewrite_page import RewritePage
 from myna_companion.ui.system_page import SystemPage
+
+log = logging.getLogger(__name__)
 
 
 class MainWindow(Adw.ApplicationWindow):
@@ -37,6 +41,11 @@ class MainWindow(Adw.ApplicationWindow):
         self.cfg: CompanionConfig = load_config()
         self.history_store = HistoryStore(max_entries=self.cfg.history.max_entries)
         self._last_status: dict[str, Any] = {}
+        self._closed = False
+        self._status_lock = threading.Lock()
+        self._status_inflight = False
+        self._restart_inflight = False
+        self._status_timer_id: int = 0
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
@@ -119,9 +128,17 @@ class MainWindow(Adw.ApplicationWindow):
         _ = (p1, p2, p3, p4)
 
         self._view_stack.connect("notify::visible-child-name", self._on_tab_changed)
+        self.connect("close-request", self._on_close_request)
 
         self.refresh_status()
-        GLib.timeout_add_seconds(3, self._periodic_status_tick)
+        self._status_timer_id = GLib.timeout_add_seconds(3, self._periodic_status_tick)
+
+    def _on_close_request(self, _win: Gtk.Window) -> bool:
+        self._closed = True
+        if self._status_timer_id:
+            GLib.source_remove(self._status_timer_id)
+            self._status_timer_id = 0
+        return False
 
     def _register_actions(self) -> None:
         actions = {
@@ -129,6 +146,7 @@ class MainWindow(Adw.ApplicationWindow):
             "restart-services": self._action_restart_services,
             "open-config-dir": self._action_open_config_dir,
             "about": self._action_about,
+            "focus-search": self._action_focus_search,
         }
         for name, cb in actions.items():
             act = Gio.SimpleAction.new(name, None)
@@ -137,30 +155,64 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_tab_changed(self, stack: Adw.ViewStack, _pspec: Any) -> None:
         name = stack.get_visible_child_name()
-        if name == "history":
+        if name == "rewrite":
+            self.rewrite_page.refresh_dynamic_info()
+        elif name == "history":
             self.history_page.refresh()
         elif name == "system":
             self.system_page.refresh_all()
 
-    def show_toast(self, message: str, timeout: int = 3) -> None:
+    def show_toast(self, message: str, timeout: int = 3) -> bool:
+        if self._closed:
+            return False
         toast = Adw.Toast.new(message)
+        toast.set_use_markup(False)
         toast.set_timeout(timeout)
+        self._toast_overlay.add_toast(toast)
+        return False
+
+    def add_toast(self, toast: Adw.Toast) -> None:
+        if self._closed:
+            return
+        toast.set_use_markup(False)
         self._toast_overlay.add_toast(toast)
 
     def save_and_reload(self, *, notify_toast: bool = False) -> None:
-        save_config(self.cfg)
+        try:
+            save_config(self.cfg)
+        except Exception as exc:
+            self.show_toast(f"Failed to save config: {exc}", timeout=5)
+            return
         self.history_store.set_max_entries(self.cfg.history.max_entries)
 
         def worker() -> None:
             try:
-                call_daemon("reload_config", timeout_s=2.0)
+                resp = call_daemon("reload_config", timeout_s=2.0)
+                if resp.get("ok"):
+                    if notify_toast:
+                        GLib.idle_add(self.show_toast, "Saved & synced with daemon")
+                else:
+                    err = resp.get("error") or "Unknown error"
+                    GLib.idle_add(
+                        self.show_toast,
+                        f"Saved, but daemon reload failed: {err}",
+                        5,
+                    )
+            except Exception as exc:
                 if notify_toast:
-                    GLib.idle_add(self.show_toast, "Saved & synced with daemon")
-            except Exception:
-                pass
-            GLib.idle_add(self.refresh_status)
+                    GLib.idle_add(
+                        self.show_toast,
+                        f"Saved locally (daemon unreachable: {exc})",
+                        5,
+                    )
+            GLib.idle_add(self._trigger_refresh_status)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _trigger_refresh_status(self) -> bool:
+        if not self._closed:
+            self.refresh_status()
+        return False
 
     def run_daemon_call(
         self,
@@ -175,28 +227,49 @@ class MainWindow(Adw.ApplicationWindow):
                 resp = call_daemon(action, payload=payload, timeout_s=timeout_s)
             except Exception as exc:
                 resp = {"ok": False, "error": f"Daemon unreachable: {exc}"}
-            if on_result is not None:
-                GLib.idle_add(on_result, resp)
+            if on_result is not None and not self._closed:
+                GLib.idle_add(self._dispatch_result, on_result, resp)
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _dispatch_result(self, callback: Any, resp: dict[str, Any]) -> bool:
+        if self._closed:
+            return False
+        callback(resp)
+        return False
+
     def _periodic_status_tick(self) -> bool:
+        if self._closed:
+            return False
         if not self.is_visible():
             return True
         self.refresh_status()
         return True
 
     def refresh_status(self) -> None:
+        if self._closed:
+            return
+        with self._status_lock:
+            if self._status_inflight:
+                return
+            self._status_inflight = True
+
         def worker() -> None:
             try:
                 resp = call_daemon("status", timeout_s=1.5)
             except Exception as exc:
                 resp = {"ok": False, "error": str(exc)}
-            GLib.idle_add(self._apply_status, resp)
+            finally:
+                with self._status_lock:
+                    self._status_inflight = False
+            if not self._closed:
+                GLib.idle_add(self._apply_status, resp)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_status(self, st: dict[str, Any]) -> bool:
+        if self._closed:
+            return False
         self._last_status = st
         for cls in ("myna-pill-online", "myna-pill-local", "myna-pill-warn"):
             self._status_pill.remove_css_class(cls)
@@ -217,37 +290,94 @@ class MainWindow(Adw.ApplicationWindow):
 
     def launch_myna_config(self) -> None:
         if path := shutil.which("myna-config"):
-            subprocess.Popen([path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                proc = subprocess.Popen(
+                    [path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                threading.Thread(target=proc.wait, daemon=True).start()
+            except Exception as exc:
+                self.show_toast(f"Could not launch myna-config: {exc}", timeout=4)
         else:
             self.show_toast("myna-config is not installed")
 
     def _action_reload_daemon(self, _act: Any, _param: Any) -> None:
-        self.save_and_reload(notify_toast=True)
+        self.cfg = load_config()
+        self.history_store.set_max_entries(self.cfg.history.max_entries)
+        self.rewrite_page.sync_from_config()
+        self.models_page.sync_from_config()
+        self.history_page.sync_from_config()
+        self.system_page.sync_from_config()
+
+        def worker() -> None:
+            try:
+                resp = call_daemon("reload_config", timeout_s=3.0)
+                if resp.get("ok"):
+                    GLib.idle_add(self.show_toast, "Reloaded config from disk & synced daemon")
+                else:
+                    err = resp.get("error") or "Unknown error"
+                    GLib.idle_add(self.show_toast, f"Daemon reload failed: {err}", 5)
+            except Exception as exc:
+                GLib.idle_add(self.show_toast, f"Reloaded locally (daemon unreachable: {exc})", 5)
+            GLib.idle_add(self._trigger_refresh_status)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _action_restart_services(self, _act: Any, _param: Any) -> None:
+        if self._restart_inflight:
+            return
+        self._restart_inflight = True
+        self.show_toast("Restarting services…")
+
         def worker() -> None:
-            res = subprocess.run(
-                ["systemctl", "--user", "restart", "myna-companion.service", "snap.myna.myna.service"],
-                capture_output=True,
-                text=True,
-            )
-            msg = (
-                "Services restarted"
-                if res.returncode == 0
-                else f"Restart failed: {res.stderr.strip()}"
-            )
-            GLib.idle_add(self.show_toast, msg)
-            GLib.idle_add(self.refresh_status)
+            try:
+                res = subprocess.run(
+                    [
+                        "systemctl",
+                        "--user",
+                        "restart",
+                        "myna-companion.service",
+                        "snap.myna.myna.service",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                msg = (
+                    "Services restarted"
+                    if res.returncode == 0
+                    else f"Restart failed: {res.stderr.strip() or f'exit {res.returncode}'}"
+                )
+            except subprocess.TimeoutExpired:
+                msg = "Restart timed out after 15 s"
+            except Exception as exc:
+                msg = f"Restart failed: {exc}"
+
+            def done() -> bool:
+                self._restart_inflight = False
+                if self._closed:
+                    return False
+                self.show_toast(msg, 4)
+                self.refresh_status()
+                return False
+
+            GLib.idle_add(done)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _action_open_config_dir(self, _act: Any, _param: Any) -> None:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        subprocess.Popen(
-            ["xdg-open", str(CONFIG_DIR)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        try:
+            ensure_private_dir(CONFIG_DIR)
+            launcher = Gtk.FileLauncher.new(Gio.File.new_for_path(str(CONFIG_DIR)))
+            launcher.launch(self, None, None)
+        except Exception as exc:
+            self.show_toast(f"Could not open config folder: {exc}", timeout=4)
+
+    def _action_focus_search(self, _act: Any, _param: Any) -> None:
+        self._view_stack.set_visible_child_name("history")
+        self.history_page.focus_search()
 
     def _action_about(self, _act: Any, _param: Any) -> None:
         about = Adw.AboutDialog(

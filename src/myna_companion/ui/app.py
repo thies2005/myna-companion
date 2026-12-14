@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sys
 from pathlib import Path
+from typing import Any
 
 import gi
 
@@ -38,7 +39,7 @@ _APP_CSS = """
 .myna-keycap-accent {
     padding: 3px 8px;
     border-radius: 6px;
-    background: linear-gradient(135deg, #E95420, #C463B1);
+    background: linear-gradient(135deg, #b8370c, #8a2876);
     color: #ffffff;
     font-family: monospace;
     font-size: 0.85em;
@@ -50,8 +51,8 @@ _APP_CSS = """
     border-radius: 999px;
     font-size: 0.8em;
     font-weight: 600;
-    background: alpha(#2ec27e, 0.16);
-    color: #26a269;
+    background: #1b7a46;
+    color: #ffffff;
 }
 
 .myna-pill-local {
@@ -59,7 +60,7 @@ _APP_CSS = """
     border-radius: 999px;
     font-size: 0.8em;
     font-weight: 600;
-    background: alpha(currentColor, 0.10);
+    background: alpha(currentColor, 0.12);
 }
 
 .myna-pill-warn {
@@ -67,8 +68,8 @@ _APP_CSS = """
     border-radius: 999px;
     font-size: 0.8em;
     font-weight: 600;
-    background: alpha(#e5a50a, 0.18);
-    color: #c68600;
+    background: #9a5b00;
+    color: #ffffff;
 }
 
 .myna-tag {
@@ -76,7 +77,7 @@ _APP_CSS = """
     border-radius: 6px;
     font-size: 0.78em;
     font-weight: 600;
-    background: alpha(currentColor, 0.08);
+    background: alpha(currentColor, 0.10);
 }
 
 .myna-tag-accent {
@@ -84,7 +85,7 @@ _APP_CSS = """
     border-radius: 6px;
     font-size: 0.78em;
     font-weight: 600;
-    background: alpha(#C463B1, 0.20);
+    background: alpha(#C463B1, 0.22);
 }
 """
 
@@ -96,11 +97,18 @@ class CompanionApplication(Adw.Application):
             flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
         )
         GLib.set_application_name(APP_NAME)
-        self._window: MainWindow | None = None
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
         Gtk.Window.set_default_icon_name(APP_ID)
+
+        quit_action = Gio.SimpleAction.new("quit", None)
+        quit_action.connect("activate", self._on_quit)
+        self.add_action(quit_action)
+
+        self.set_accels_for_action("app.quit", ["<Control>q"])
+        self.set_accels_for_action("win.reload-daemon", ["<Control>r"])
+        self.set_accels_for_action("win.focus-search", ["<Control>f"])
 
         # Make sure icon theme finds our SVG even when launched directly from source tree.
         assets_dir = Path(__file__).resolve().parent.parent / "assets"
@@ -120,10 +128,14 @@ class CompanionApplication(Adw.Application):
                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
             )
 
+    def _on_quit(self, _action: Gio.SimpleAction, _param: Any) -> None:
+        self.quit()
+
     def do_activate(self) -> None:
-        if self._window is None:
-            self._window = MainWindow(self)
-        self._window.present()
+        win = self.props.active_window
+        if win is None:
+            win = MainWindow(self)
+        win.present()
 
 
 def main(argv: list[str] | None = None) -> int:
