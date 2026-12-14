@@ -18,10 +18,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_inst = sub.add_parser("install", help="Compile trigger, install desktop/systemd assets, hook shortcut, and start services")
-    p_inst.add_argument("--no-shortcut-hook", action="store_true", help="Do not modify GNOME custom keybinding")
+    p_inst = sub.add_parser(
+        "install",
+        help="Compile trigger, install desktop/systemd assets, hook shortcut, and start services",
+    )
+    p_inst.add_argument(
+        "--no-shortcut-hook", action="store_true", help="Do not modify GNOME custom keybinding"
+    )
 
-    sub.add_parser("uninstall", help="Restore original shortcut & Myna service and remove user units")
+    sub.add_parser(
+        "uninstall", help="Restore original shortcut & Myna service and remove user units"
+    )
     sub.add_parser("status", help="Query live daemon status JSON")
     sub.add_parser("diagnostics", help="Print full non-sensitive diagnostics report")
     sub.add_parser("bypass", help="Bypass companion backend proxy without uninstalling")
@@ -39,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "uninstall":
         sysint.uninstall_all()
-        print("Myna Companion uninstalled; stock Myna restored.")
+        print("Myna Companion uninstalled; stock Myna restored (config & history preserved).")
         return 0
 
     if args.cmd == "bypass":
@@ -66,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         subprocess.run(
             ["systemctl", "--user", "restart", "myna-companion.service", "snap.myna.myna.service"],
             check=True,
+            timeout=15,
         )
         print("Restarted myna-companion.service and snap.myna.myna.service")
         return 0

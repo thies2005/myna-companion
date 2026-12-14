@@ -11,13 +11,17 @@ import subprocess
 import threading
 import time
 import unicodedata
-from pathlib import Path
 
 import gi
 
 gi.require_version("GLib", "2.0")
-gi.require_version("IBus", "1.0")
-from gi.repository import GLib, IBus  # noqa: E402
+from gi.repository import GLib  # noqa: E402
+
+try:
+    gi.require_version("IBus", "1.0")
+    from gi.repository import IBus  # noqa: E402
+except (ImportError, ValueError):
+    IBus = None  # type: ignore[assignment]
 
 from myna_companion.config import RewriteConfig
 
@@ -44,11 +48,20 @@ _BUS_VIRTUAL = 0x06
 _SUPPORTED_KEYS = (KEY_BACKSPACE, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_C, KEY_V)
 
 
+def _is_regional_indicator(cp: int) -> bool:
+    return 0x1F1E6 <= cp <= 0x1F1FF
+
+
+def _is_skin_tone_modifier(cp: int) -> bool:
+    return 0x1F3FB <= cp <= 0x1F3FF
+
+
 def grapheme_count(text: str) -> int:
     """Count user-perceived grapheme clusters (accurate BackSpace count for editors/terminals).
 
     Handles NFC normalization, combining marks (Mn/Me), variation selectors (FE00-FE0F),
-    Zero-Width Joiner (ZWJ) emoji sequences, and regional indicator pairs.
+    Fitzpatrick skin-tone modifiers (1F3FB-1F3FF), Zero-Width Joiner (ZWJ) emoji sequences,
+    and regional indicator flag pairs (1F1E6-1F1FF).
     """
     if not text:
         return 0
@@ -63,14 +76,24 @@ def grapheme_count(text: str) -> int:
             count += 1
             i += 2
             continue
+        cp0 = ord(ch)
         count += 1
         i += 1
-        # Consume trailing combining marks, variation selectors, and ZWJ chains
+        # Regional indicator pair (e.g., flag emoji) forms a single grapheme cluster
+        if _is_regional_indicator(cp0) and i < n and _is_regional_indicator(ord(s[i])):
+            i += 1
+            continue
+        # Consume trailing combining marks, variation selectors, skin-tone modifiers, and ZWJ chains
         while i < n:
             nxt = s[i]
             cat = unicodedata.category(nxt)
             cp = ord(nxt)
-            if cat in ("Mn", "Me") or 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF:
+            if (
+                cat in ("Mn", "Me")
+                or 0xFE00 <= cp <= 0xFE0F
+                or 0xE0100 <= cp <= 0xE01EF
+                or _is_skin_tone_modifier(cp)
+            ):
                 i += 1
                 continue
             if cp == 0x200D and i + 1 < n:  # ZWJ joins next codepoint into same cluster
@@ -185,7 +208,6 @@ class UinputKeyboard:
         if not ydotool:
             return False
         args = [ydotool, "key", "-d", str(max(1, delay_ms))]
-        seq = f"{KEY_BACKSPACE}:1 {KEY_BACKSPACE}:0"
         # Batch to stay well under argv limits
         batch = 100
         for start in range(0, count, batch):
@@ -207,27 +229,32 @@ class UinputKeyboard:
         return res.returncode == 0
 
 
-class _CompanionIbusEngine(IBus.Engine):
-    __gtype_name__ = "MynaCompanionIbusEngine"
+if IBus is not None:
 
-    def __init__(self, focus_event: threading.Event, state_box: dict[str, object]) -> None:
-        super().__init__(has_focus_id=True)
-        self._focus_event = focus_event
-        self._state_box = state_box
+    class _CompanionIbusEngine(IBus.Engine):
+        __gtype_name__ = "MynaCompanionIbusEngine"
 
-    def do_focus_in(self) -> None:
-        self._state_box["engine"] = self
-        self._focus_event.set()
+        def __init__(self, focus_event: threading.Event, state_box: dict[str, object]) -> None:
+            super().__init__(has_focus_id=True)
+            self._focus_event = focus_event
+            self._state_box = state_box
 
-    def do_focus_in_id(self, object_path: str, client: str) -> None:
-        self._state_box["engine"] = self
-        self._focus_event.set()
+        def do_focus_in(self) -> None:
+            self._state_box["engine"] = self
+            self._focus_event.set()
 
-    def do_focus_out(self) -> None:
-        self._focus_event.clear()
+        def do_focus_in_id(self, object_path: str, client: str) -> None:
+            self._state_box["engine"] = self
+            self._focus_event.set()
 
-    def do_focus_out_id(self, object_path: str) -> None:
-        self._focus_event.clear()
+        def do_focus_out(self) -> None:
+            self._focus_event.clear()
+
+        def do_focus_out_id(self, object_path: str) -> None:
+            self._focus_event.clear()
+
+else:
+    _CompanionIbusEngine = None  # type: ignore[assignment,misc]
 
 
 class IbusCommitter:
@@ -238,6 +265,7 @@ class IbusCommitter:
 
     def __init__(self) -> None:
         self._thread: threading.Thread | None = None
+        self._ctx: GLib.MainContext | None = None
         self._loop: GLib.MainLoop | None = None
         self._bus: IBus.Bus | None = None
         self._factory: IBus.Factory | None = None
@@ -247,7 +275,17 @@ class IbusCommitter:
         self._op_lock = threading.Lock()
         self._init_ok = False
 
+    def _invoke(self, fn: object) -> None:
+        ctx = self._ctx
+        if ctx is not None:
+            ctx.invoke_full(GLib.PRIORITY_DEFAULT, fn)  # type: ignore[arg-type]
+        else:
+            GLib.idle_add(fn)  # type: ignore[arg-type]
+
     def start(self) -> bool:
+        if IBus is None:
+            log.warning("IBus GI typelib not available; falling back to clipboard injection")
+            return False
         if self._thread is not None and self._thread.is_alive():
             return self._init_ok
         self._ready.clear()
@@ -257,10 +295,18 @@ class IbusCommitter:
         return self._init_ok
 
     def stop(self) -> None:
-        if self._loop is not None and self._loop.is_running():
-            GLib.idle_add(self._loop.quit)
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            def _quit() -> bool:
+                loop.quit()
+                return False
+
+            self._invoke(_quit)
 
     def _run_loop(self) -> None:
+        ctx = GLib.MainContext.new()
+        self._ctx = ctx
+        ctx.push_thread_default()
         try:
             IBus.init()
             bus = IBus.Bus()
@@ -306,7 +352,7 @@ class IbusCommitter:
 
             self._bus = bus
             self._factory = factory
-            self._loop = GLib.MainLoop()
+            self._loop = GLib.MainLoop.new(ctx, False)
             self._init_ok = True
             self._ready.set()
             log.info("IBus companion committer registered")
@@ -315,6 +361,8 @@ class IbusCommitter:
             log.warning("IBus committer init failed: %s", exc)
             self._init_ok = False
             self._ready.set()
+        finally:
+            ctx.pop_thread_default()
 
     def commit_text(self, text: str, timeout_s: float = 0.5) -> bool:
         if not text:
@@ -347,7 +395,7 @@ class IbusCommitter:
                 done_evt.set()
                 return False
 
-            GLib.idle_add(switch_on_loop)
+            self._invoke(switch_on_loop)
             done_evt.wait(timeout=0.5)
             if not ok_box[0]:
                 return False
@@ -373,7 +421,7 @@ class IbusCommitter:
                     commit_done.set()
                     return False
 
-                GLib.idle_add(do_commit)
+                self._invoke(do_commit)
                 commit_done.wait(timeout=0.5)
                 if commit_ok[0]:
                     time.sleep(0.04)
@@ -390,7 +438,7 @@ class IbusCommitter:
                         restore_done.set()
                         return False
 
-                    GLib.idle_add(restore_engine)
+                    self._invoke(restore_engine)
                     restore_done.wait(timeout=0.5)
 
 
@@ -438,7 +486,13 @@ def write_clipboard_bytes(data: bytes, timeout_s: float = 0.8) -> bool:
         assert proc.stdin is not None
         proc.stdin.write(data)
         proc.stdin.close()
-        # wl-copy forks into background to serve Wayland selection; wait briefly
+        # wl-copy forks into background to serve Wayland selection; reap parent to avoid zombies.
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            threading.Thread(
+                target=lambda p=proc: p.wait(), name="reap-wl-copy", daemon=True
+            ).start()
         time.sleep(0.06)
         return True
     except Exception:
@@ -481,6 +535,8 @@ class TextReplacer:
         time.sleep(0.04)
         pasted = self.keyboard.send_chord((KEY_LEFTCTRL, KEY_V))
         if not pasted:
+            if prev is not None:
+                write_clipboard_bytes(prev)
             return False
         if prev is not None:
             def restore() -> None:

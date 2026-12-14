@@ -8,10 +8,12 @@ import json
 import logging
 import os
 import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -36,6 +38,7 @@ from myna_companion.paths import (
 )
 from myna_companion.proxy import MynaBackendProxy
 from myna_companion.secrets import SERVICE_GOOGLE, SERVICE_OPENAI, get_secret
+from myna_companion.security_utils import ensure_private_dir, sanitize_error, verify_peer_uid
 from myna_companion.stt_providers import test_google_stt_connection
 from myna_companion.tts_google import GoogleTtsEngine
 from myna_companion.vocabulary import read_myna_settings
@@ -58,14 +61,13 @@ class MynaDbusBridge:
     def __init__(self) -> None:
         self._state: str = "unknown"
         self._proxy: Gio.DBusProxy | None = None
+        self._ctx: GLib.MainContext | None = None
         self._loop: GLib.MainLoop | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
 
     @property
     def state(self) -> str:
-        if self._proxy is not None and self._proxy.get_name_owner() is None:
-            return "offline"
         return self._state
 
     def start(self) -> None:
@@ -77,12 +79,21 @@ class MynaDbusBridge:
         self._ready.wait(timeout=2.0)
 
     def stop(self) -> None:
-        if self._loop is not None and self._loop.is_running():
-            GLib.idle_add(self._loop.quit)
+        ctx = self._ctx
+        loop = self._loop
+        if ctx is not None and loop is not None and loop.is_running():
+            def _quit() -> bool:
+                loop.quit()
+                return False
+
+            ctx.invoke_full(GLib.PRIORITY_DEFAULT, _quit)
 
     def _run(self) -> None:
+        ctx = GLib.MainContext.new()
+        self._ctx = ctx
+        ctx.push_thread_default()
         try:
-            self._loop = GLib.MainLoop()
+            self._loop = GLib.MainLoop.new(ctx, False)
             self._proxy = Gio.DBusProxy.new_for_bus_sync(
                 Gio.BusType.SESSION,
                 Gio.DBusProxyFlags.DO_NOT_AUTO_START,
@@ -98,8 +109,10 @@ class MynaDbusBridge:
             self._ready.set()
             self._loop.run()
         except Exception as exc:
-            log.warning("D-Bus bridge failed: %s", exc)
+            log.warning("D-Bus bridge failed: %s", sanitize_error(exc))
             self._ready.set()
+        finally:
+            ctx.pop_thread_default()
 
     def _refresh_state(self) -> None:
         if self._proxy is None:
@@ -124,22 +137,25 @@ class MynaDbusBridge:
 
     def toggle(self) -> bool:
         """Ask Myna to start or stop dictation immediately."""
-        if self._proxy is not None and self._proxy.get_name_owner() is not None:
+        if self._proxy is not None and self._state != "offline":
             try:
                 self._proxy.call_sync("Toggle", None, Gio.DBusCallFlags.NONE, 1000, None)
                 return True
             except Exception as exc:
-                log.debug("D-Bus Toggle() failed: %s", exc)
+                log.debug("D-Bus Toggle() failed: %s", sanitize_error(exc))
 
         # Fallback if D-Bus proxy isn't active
-        for cmd in (["/snap/bin/myna.toggle"], ["snap", "run", "myna.toggle"]):
-            if os.path.exists(cmd[0]) or cmd[0] == "snap":
+        for cmd in (["/snap/bin/myna.toggle"], ["/usr/bin/snap", "run", "myna.toggle"]):
+            if os.path.exists(cmd[0]):
                 try:
-                    subprocess.Popen(
+                    proc = subprocess.Popen(
                         cmd,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
+                    threading.Thread(
+                        target=lambda p=proc: p.wait(), name="reap-toggle", daemon=True
+                    ).start()
                     return True
                 except Exception:
                     continue
@@ -186,10 +202,17 @@ class TriggerController:
         self._clock = clock
         self._last_utterance: UtteranceSnapshot | None = None
         self._pending_timer: asyncio.TimerHandle | None = None
+        self._background_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def last_utterance(self) -> UtteranceSnapshot | None:
         return self._last_utterance
+
+    def _spawn(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     def record_utterance(self, entry: HistoryEntry, text: str) -> None:
         self._last_utterance = UtteranceSnapshot(
@@ -206,15 +229,15 @@ class TriggerController:
             self._last_utterance.rewritten = rewritten
             self._last_utterance.completed_at = self._clock()
 
-    def _can_rewrite_now(self, cfg: CompanionConfig) -> bool:
+    async def _can_rewrite_now(self, cfg: CompanionConfig) -> bool:
         if cfg.rewrite.mode != "double_tap":
             return False
         if self._last_utterance is not None:
             age = self._clock() - self._last_utterance.completed_at
             if age <= cfg.rewrite.rewrite_window_s and self._last_utterance.current_text.strip():
                 return True
-        if cfg.rewrite.rewrite_selection_fallback and self._has_selection():
-            return True
+        if cfg.rewrite.rewrite_selection_fallback:
+            return bool(await asyncio.to_thread(self._has_selection))
         return False
 
     async def handle_trigger(self) -> str:
@@ -226,18 +249,18 @@ class TriggerController:
             if self._pending_timer is not None:
                 self._pending_timer.cancel()
                 self._pending_timer = None
-            self._toggle_myna()
+            await asyncio.to_thread(self._toggle_myna)
             return "toggled_stop"
 
         # Second tap inside the double-tap window -> rewrite instead of starting dictation!
         if self._pending_timer is not None:
             self._pending_timer.cancel()
             self._pending_timer = None
-            asyncio.create_task(self._invoke_double_tap())
+            self._spawn(self._invoke_double_tap())
             return "double_tap_rewrite"
 
-        if not self._can_rewrite_now(cfg):
-            self._toggle_myna()
+        if not await self._can_rewrite_now(cfg):
+            await asyncio.to_thread(self._toggle_myna)
             return "toggled_start"
 
         loop = asyncio.get_running_loop()
@@ -245,15 +268,18 @@ class TriggerController:
 
         def on_timeout() -> None:
             self._pending_timer = None
-            self._toggle_myna()
+            self._spawn(asyncio.to_thread(self._toggle_myna))
 
         self._pending_timer = loop.call_later(delay_s, on_timeout)
         return "armed_double_tap"
 
     async def _invoke_double_tap(self) -> None:
-        res = self._on_double_tap()
-        if asyncio.iscoroutine(res):
-            await res
+        try:
+            res = self._on_double_tap()
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception as exc:
+            log.warning("Double-tap rewrite task failed: %s", sanitize_error(exc))
 
 
 class CompanionDaemon:
@@ -269,6 +295,7 @@ class CompanionDaemon:
         self.notifier = Notifier()
         self.rewrite_in_progress = False
         self._rewrite_lock = asyncio.Lock()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
 
         self.trigger = TriggerController(
             get_config=lambda: self.cfg,
@@ -285,6 +312,12 @@ class CompanionDaemon:
         )
         self._stop_event = asyncio.Event()
 
+    def _spawn(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
     def reload_config(self) -> None:
         self.cfg = load_config()
         self.history.set_max_entries(self.cfg.history.max_entries)
@@ -292,7 +325,14 @@ class CompanionDaemon:
     def _on_proxy_utterance(self, entry: HistoryEntry, final_text: str) -> None:
         self.trigger.record_utterance(entry, final_text)
         if entry.rewritten_text and self.cfg.tts.enabled and self.cfg.tts.auto_speak_rewritten:
-            asyncio.create_task(self.speak_text(final_text))
+            self._spawn(self.speak_text(final_text))
+
+    @staticmethod
+    def _guard_selection_output(source_text: str, rewritten_text: str) -> str:
+        """Prevent prompt-injected newlines from executing commands when source was single-line."""
+        if "\n" not in source_text and "\r" not in source_text:
+            return " ".join(rewritten_text.splitlines()).strip()
+        return rewritten_text.rstrip("\r\n")
 
     async def rewrite_latest_or_selection(
         self,
@@ -320,7 +360,7 @@ class CompanionDaemon:
 
                 selection_text = ""
                 if force_selection or (not use_last and cfg.rewrite.rewrite_selection_fallback):
-                    selection_text = read_primary_selection()
+                    selection_text = await asyncio.to_thread(read_primary_selection)
 
                 if not use_last and not selection_text:
                     return {"ok": False, "error": "No recent dictation or selection to rewrite"}
@@ -332,8 +372,9 @@ class CompanionDaemon:
                     if cfg.rewrite.include_myna_vocabulary
                     else ()
                 )
-                api_key = get_secret(
-                    SERVICE_GOOGLE if cfg.llm.provider == "google" else SERVICE_OPENAI
+                api_key = await asyncio.to_thread(
+                    get_secret,
+                    SERVICE_GOOGLE if cfg.llm.provider == "google" else SERVICE_OPENAI,
                 )
 
                 res = await self.rewrite_engine.rewrite(
@@ -343,6 +384,11 @@ class CompanionDaemon:
                     api_key=api_key,
                     vocabulary=vocab,
                 )
+                final_text = (
+                    res.text
+                    if use_last
+                    else self._guard_selection_output(source_text, res.text)
+                )
 
                 loop = asyncio.get_running_loop()
                 if use_last and snap is not None:
@@ -350,18 +396,19 @@ class CompanionDaemon:
                         None,
                         self.replacer.replace_in_place,
                         source_text,
-                        res.text,
+                        final_text,
                         cfg.rewrite,
                     )
                     if not ok:
                         self.notifier.send("Rewrite ready on clipboard", detail)
-                        return {"ok": False, "error": detail, "text": res.text}
+                        return {"ok": False, "error": detail, "text": final_text}
 
-                    self.trigger.update_current_text(res.text, rewritten=True)
+                    self.trigger.update_current_text(final_text, rewritten=True)
                     if cfg.history.enabled:
-                        self.history.update_rewrite(
+                        await asyncio.to_thread(
+                            self.history.update_rewrite,
                             snap.history_id,
-                            rewritten_text=res.text,
+                            rewritten_text=final_text,
                             profile_id=profile.id,
                             profile_name=profile.name,
                             llm_provider=res.provider,
@@ -372,16 +419,17 @@ class CompanionDaemon:
                     ok, detail = await loop.run_in_executor(
                         None,
                         self.replacer.inject_text,
-                        res.text,
+                        final_text,
                         cfg.rewrite,
                     )
                     if not ok:
                         return {"ok": False, "error": "Injection failed"}
                     if cfg.history.enabled:
-                        self.history.add_entry(
+                        await asyncio.to_thread(
+                            self.history.add_entry,
                             stt_engine="selection",
                             raw_text=source_text,
-                            rewritten_text=res.text,
+                            rewritten_text=final_text,
                             profile_id=profile.id,
                             profile_name=profile.name,
                             llm_provider=res.provider,
@@ -396,31 +444,37 @@ class CompanionDaemon:
                         f"{res.latency_ms} ms · {res.model}",
                     )
                 if cfg.tts.enabled and cfg.tts.auto_speak_rewritten:
-                    asyncio.create_task(self.speak_text(res.text))
+                    self._spawn(self.speak_text(final_text))
                 return {
                     "ok": True,
-                    "text": res.text,
+                    "text": final_text,
                     "latency_ms": res.latency_ms,
                     "profile": profile.name,
                 }
             except Exception as exc:
-                log.warning("Rewrite failed: %s", exc)
-                self.notifier.send("Rewrite failed", str(exc))
-                return {"ok": False, "error": str(exc)}
+                safe_err = sanitize_error(exc)
+                log.warning("Rewrite failed: %s", safe_err)
+                self.notifier.send("Rewrite failed", safe_err)
+                return {"ok": False, "error": safe_err}
             finally:
                 self.rewrite_in_progress = False
 
     async def speak_text(self, text: str) -> dict[str, Any]:
         if not self.cfg.tts.enabled:
             return {"ok": False, "error": "TTS is disabled"}
-        api_key = get_secret(SERVICE_GOOGLE)
+        api_key = await asyncio.to_thread(get_secret, SERVICE_GOOGLE)
+        if not api_key:
+            msg = "Google Gemini API key is not configured"
+            self.notifier.send("Google TTS failed", msg)
+            return {"ok": False, "error": msg}
         try:
             await self.tts_engine.speak(text, api_key=api_key, tts_cfg=self.cfg.tts)
             return {"ok": True}
         except Exception as exc:
-            log.warning("TTS playback failed: %s", exc)
-            self.notifier.send("Google TTS failed", str(exc))
-            return {"ok": False, "error": str(exc)}
+            safe_err = sanitize_error(exc)
+            log.warning("TTS playback failed: %s", safe_err)
+            self.notifier.send("Google TTS failed", safe_err)
+            return {"ok": False, "error": safe_err}
 
     async def handle_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
         action = str(req.get("action") or "")
@@ -436,17 +490,29 @@ class CompanionDaemon:
             )
 
         if action == "speak_selection":
-            text = read_primary_selection()
+            if not self.cfg.tts.enabled:
+                return {"ok": False, "error": "TTS is disabled"}
+            api_key = await asyncio.to_thread(get_secret, SERVICE_GOOGLE)
+            if not api_key:
+                return {"ok": False, "error": "Google Gemini API key is not configured"}
+            text = await asyncio.to_thread(read_primary_selection)
             if not text:
                 return {"ok": False, "error": "No highlighted selection"}
-            asyncio.create_task(self.speak_text(text))
+            self._spawn(self.speak_text(text))
             return {"ok": True}
 
         if action == "speak_text":
             text = str(req.get("text") or "").strip()
             if not text:
                 return {"ok": False, "error": "Empty text"}
-            asyncio.create_task(self.speak_text(text))
+            if not self.cfg.tts.enabled:
+                return {"ok": False, "error": "TTS is disabled"}
+            api_key = await asyncio.to_thread(get_secret, SERVICE_GOOGLE)
+            if not api_key:
+                return {"ok": False, "error": "Google Gemini API key is not configured"}
+            if req.get("wait"):
+                return await self.speak_text(text)
+            self._spawn(self.speak_text(text))
             return {"ok": True}
 
         if action == "stop_tts":
@@ -463,8 +529,9 @@ class CompanionDaemon:
             vocab = (
                 read_myna_settings().vocabulary if self.cfg.rewrite.include_myna_vocabulary else ()
             )
-            api_key = get_secret(
-                SERVICE_GOOGLE if self.cfg.llm.provider == "google" else SERVICE_OPENAI
+            api_key = await asyncio.to_thread(
+                get_secret,
+                SERVICE_GOOGLE if self.cfg.llm.provider == "google" else SERVICE_OPENAI,
             )
             try:
                 res = await self.rewrite_engine.rewrite(
@@ -482,19 +549,23 @@ class CompanionDaemon:
                     "model": res.model,
                 }
             except Exception as exc:
-                return {"ok": False, "error": str(exc)}
+                return {"ok": False, "error": sanitize_error(exc)}
 
         if action == "rewrite_history_entry":
-            entry_id = int(req.get("entry_id") or 0)
-            entry = self.history.get_entry(entry_id)
+            try:
+                entry_id = int(req.get("entry_id") or 0)
+            except (ValueError, TypeError):
+                return {"ok": False, "error": "Invalid entry_id"}
+            entry = await asyncio.to_thread(self.history.get_entry, entry_id)
             if entry is None:
                 return {"ok": False, "error": "History entry not found"}
             profile = self.cfg.profile_by_id(req.get("profile_id"))
             vocab = (
                 read_myna_settings().vocabulary if self.cfg.rewrite.include_myna_vocabulary else ()
             )
-            api_key = get_secret(
-                SERVICE_GOOGLE if self.cfg.llm.provider == "google" else SERVICE_OPENAI
+            api_key = await asyncio.to_thread(
+                get_secret,
+                SERVICE_GOOGLE if self.cfg.llm.provider == "google" else SERVICE_OPENAI,
             )
             try:
                 res = await self.rewrite_engine.rewrite(
@@ -504,7 +575,8 @@ class CompanionDaemon:
                     api_key=api_key,
                     vocabulary=vocab,
                 )
-                updated = self.history.update_rewrite(
+                updated = await asyncio.to_thread(
+                    self.history.update_rewrite,
                     entry.id,
                     rewritten_text=res.text,
                     profile_id=profile.id,
@@ -515,11 +587,12 @@ class CompanionDaemon:
                 )
                 return {"ok": True, "entry": asdict(updated) if updated else None}
             except Exception as exc:
-                return {"ok": False, "error": str(exc)}
+                return {"ok": False, "error": sanitize_error(exc)}
 
         if action == "test_llm":
-            api_key = get_secret(
-                SERVICE_GOOGLE if self.cfg.llm.provider == "google" else SERVICE_OPENAI
+            api_key = await asyncio.to_thread(
+                get_secret,
+                SERVICE_GOOGLE if self.cfg.llm.provider == "google" else SERVICE_OPENAI,
             )
             ok, detail, latency_ms = await self.rewrite_engine.test_connection(
                 self.cfg.llm, api_key
@@ -527,15 +600,15 @@ class CompanionDaemon:
             return {"ok": ok, "detail": detail, "latency_ms": latency_ms}
 
         if action == "test_stt":
-            api_key = get_secret(SERVICE_GOOGLE)
+            api_key = await asyncio.to_thread(get_secret, SERVICE_GOOGLE)
             ok, detail = await test_google_stt_connection(api_key, self.cfg.stt.google_model)
             return {"ok": ok, "detail": detail}
 
         if action == "status":
             local_path, local_name = self.proxy.resolve_local_provider()
             myna_settings = read_myna_settings()
-            google_key = bool(get_secret(SERVICE_GOOGLE))
-            openai_key = bool(get_secret(SERVICE_OPENAI))
+            google_key = bool(await asyncio.to_thread(get_secret, SERVICE_GOOGLE))
+            openai_key = bool(await asyncio.to_thread(get_secret, SERVICE_OPENAI))
             return {
                 "ok": True,
                 "daemon_pid": os.getpid(),
@@ -572,14 +645,25 @@ class CompanionDaemon:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        raw_sock = writer.get_extra_info("socket")
+        if raw_sock is not None and not verify_peer_uid(raw_sock):
+            log.warning("Rejected control socket connection from unauthorized UID")
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+            return
+
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=2.0)
             if not raw:
                 return
             req = json.loads(raw.decode("utf-8"))
-            resp = await self.handle_rpc(req)
+            if not isinstance(req, dict):
+                resp: dict[str, Any] = {"ok": False, "error": "Request must be a JSON object"}
+            else:
+                resp = await self.handle_rpc(req)
         except Exception as exc:
-            resp = {"ok": False, "error": str(exc)}
+            resp = {"ok": False, "error": sanitize_error(exc)}
         try:
             writer.write((json.dumps(resp) + "\n").encode("utf-8"))
             await writer.drain()
@@ -594,15 +678,26 @@ class CompanionDaemon:
         self.dbus.start()
         self.replacer.start()
 
-        CONTROL_SOCKET_PATH.parent.mkdir(parents=True, exist_ok=True)
-        if CONTROL_SOCKET_PATH.exists():
-            with contextlib.suppress(OSError):
+        ensure_private_dir(CONTROL_SOCKET_PATH.parent)
+        try:
+            st = CONTROL_SOCKET_PATH.lstat()
+            if stat.S_ISSOCK(st.st_mode):
                 CONTROL_SOCKET_PATH.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
 
-        control_server = await asyncio.start_unix_server(
-            self._serve_control_client, path=str(CONTROL_SOCKET_PATH)
-        )
-        os.chmod(CONTROL_SOCKET_PATH, 0o600)
+        old_umask = os.umask(0o177)
+        try:
+            control_server = await asyncio.start_unix_server(
+                self._serve_control_client, path=str(CONTROL_SOCKET_PATH)
+            )
+        finally:
+            os.umask(old_umask)
+        with contextlib.suppress(OSError):
+            if stat.S_ISSOCK(CONTROL_SOCKET_PATH.lstat().st_mode):
+                os.chmod(CONTROL_SOCKET_PATH, 0o600)
 
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -620,7 +715,10 @@ class CompanionDaemon:
             control_server.close()
             await control_server.wait_closed()
             with contextlib.suppress(OSError):
-                CONTROL_SOCKET_PATH.unlink()
+                if stat.S_ISSOCK(CONTROL_SOCKET_PATH.lstat().st_mode):
+                    CONTROL_SOCKET_PATH.unlink()
+            for task in list(self._background_tasks):
+                task.cancel()
             await self.tts_engine.stop()
             self.replacer.stop()
             self.dbus.stop()

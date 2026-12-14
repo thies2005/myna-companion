@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -30,6 +32,7 @@ from myna_companion.paths import (
     PROXY_SOCKET_PATH,
     STATE_PATH,
 )
+from myna_companion.security_utils import ensure_private_dir
 from myna_companion.stt_providers import discover_local_provider_socket
 from myna_companion.vocabulary import read_myna_settings
 
@@ -62,11 +65,13 @@ def _load_state() -> dict[str, Any]:
 
 
 def _save_state(state: dict[str, Any]) -> None:
-    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(STATE_PATH.parent)
     STATE_PATH.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    with contextlib.suppress(OSError):
+        os.chmod(STATE_PATH, 0o600)
 
 
-def _systemctl_user(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+def _systemctl_user(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["systemctl", "--user", *args],
         capture_output=True,
@@ -76,12 +81,29 @@ def _systemctl_user(*args: str, check: bool = False) -> subprocess.CompletedProc
     )
 
 
+def _quote_desktop_exec(path: Path) -> str:
+    raw = str(path)
+    if any(ch in raw for ch in (' ', '"', '\\', '$', '`')):
+        escaped = raw.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+        return f'"{escaped}"'
+    return raw
+
+
+def _quote_systemd_exec(path: Path) -> str:
+    raw = str(path)
+    if any(ch in raw for ch in (' ', '"', '\\', '%')):
+        escaped = raw.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+        return f'"{escaped}"'
+    return raw
+
+
 def trigger_binary_path() -> Path:
     return LOCAL_BIN_DIR / "myna-companion-trigger"
 
 
 def install_executables() -> None:
     LOCAL_BIN_DIR.mkdir(parents=True, exist_ok=True)
+    py_quoted = shlex.quote(str(VENV_BIN_DIR / "python"))
 
     for name in ("myna-companion", "myna-companiond", "myna-companionctl"):
         target = VENV_BIN_DIR / name
@@ -97,7 +119,7 @@ def install_executables() -> None:
                 "myna-companionctl": "myna_companion.cli",
             }[name]
             dest.write_text(
-                f"#!/bin/sh\nexec {VENV_BIN_DIR / 'python'} -m {mod} \"$@\"\n",
+                f"#!/bin/sh\nexec {py_quoted} -m {mod} \"$@\"\n",
                 encoding="utf-8",
             )
             os.chmod(dest, 0o755)
@@ -108,7 +130,20 @@ def install_executables() -> None:
         if trig_dest.exists() or trig_dest.is_symlink():
             trig_dest.unlink()
         subprocess.run(
-            [gcc, "-O2", "-Wall", "-Wextra", "-o", str(trig_dest), str(TRIGGER_C_PATH)],
+            [
+                gcc,
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-fstack-protector-strong",
+                "-D_FORTIFY_SOURCE=2",
+                "-fPIE",
+                "-pie",
+                "-Wl,-z,relro,-z,now",
+                "-o",
+                str(trig_dest),
+                str(TRIGGER_C_PATH),
+            ],
             check=True,
             timeout=20,
         )
@@ -117,7 +152,7 @@ def install_executables() -> None:
         if trig_dest.exists() or trig_dest.is_symlink():
             trig_dest.unlink()
         trig_dest.write_text(
-            f"#!/bin/sh\nexec {VENV_BIN_DIR / 'python'} -m myna_companion.trigger \"$@\"\n",
+            f"#!/bin/sh\nexec {py_quoted} -m myna_companion.trigger \"$@\"\n",
             encoding="utf-8",
         )
         os.chmod(trig_dest, 0o755)
@@ -138,7 +173,7 @@ def install_desktop_assets() -> None:
                 "Name=Myna Companion",
                 "GenericName=Dictation AI Companion",
                 "Comment=AI rewrite, online Google STT & TTS companion for Myna dictation",
-                f"Exec={LOCAL_BIN_DIR / 'myna-companion'}",
+                f"Exec={_quote_desktop_exec(LOCAL_BIN_DIR / 'myna-companion')}",
                 f"Icon={APP_ID}",
                 "Terminal=false",
                 "Categories=Utility;Accessibility;GNOME;GTK;",
@@ -191,7 +226,7 @@ def install_systemd_units() -> None:
                 "",
                 "[Service]",
                 "Type=simple",
-                f"ExecStart={LOCAL_BIN_DIR / 'myna-companiond'}",
+                f"ExecStart={_quote_systemd_exec(LOCAL_BIN_DIR / 'myna-companiond')}",
                 "Restart=on-failure",
                 "RestartSec=2s",
                 "Environment=PYTHONUNBUFFERED=1",
@@ -233,14 +268,14 @@ def enable_proxy_dropin() -> None:
     write_myna_dropin()
     _systemctl_user("daemon-reload")
     _systemctl_user("enable", "--now", "myna-companion.socket", "myna-companion.service")
-    _systemctl_user("restart", "snap.myna.myna.service")
+    _systemctl_user("restart", "snap.myna.myna.service", check=False)
 
 
 def bypass_proxy_dropin() -> None:
     if MYNA_DROPIN_PATH.exists():
         MYNA_DROPIN_PATH.unlink()
     _systemctl_user("daemon-reload")
-    _systemctl_user("restart", "snap.myna.myna.service")
+    _systemctl_user("restart", "snap.myna.myna.service", check=False)
 
 
 def _find_myna_keybinding_path() -> str | None:
@@ -257,9 +292,8 @@ def _find_myna_keybinding_path() -> str | None:
     for p in paths:
         try:
             kb = Gio.Settings.new_with_path(CUSTOM_KB_SCHEMA, p)
-            cmd = kb.get_string("command")
-            name = kb.get_string("name")
-            if "myna" in cmd.lower() or "myna" in name.lower():
+            cmd = kb.get_string("command").lower()
+            if "myna.toggle" in cmd or "myna-companion-trigger" in cmd:
                 return p
         except Exception:
             continue
@@ -328,7 +362,7 @@ def install_all(*, hook_shortcut: bool = True) -> dict[str, Any]:
     _systemctl_user("enable", "myna-companion.socket", "myna-companion.service")
     _systemctl_user("restart", "myna-companion.socket")
     _systemctl_user("restart", "myna-companion.service")
-    _systemctl_user("restart", "snap.myna.myna.service")
+    _systemctl_user("restart", "snap.myna.myna.service", check=False)
 
     kb_status = hook_gnome_shortcut() if hook_shortcut else get_shortcut_status()
     return {
@@ -341,7 +375,9 @@ def install_all(*, hook_shortcut: bool = True) -> dict[str, Any]:
 
 def uninstall_all() -> None:
     restore_gnome_shortcut()
-    _systemctl_user("disable", "--now", "myna-companion.service", "myna-companion.socket")
+    _systemctl_user(
+        "disable", "--now", "myna-companion.service", "myna-companion.socket", check=False
+    )
     for path in (
         MYNA_DROPIN_PATH,
         COMPANION_SERVICE_PATH,
@@ -355,8 +391,8 @@ def uninstall_all() -> None:
     ):
         if path.exists() or path.is_symlink():
             path.unlink()
-    _systemctl_user("daemon-reload")
-    _systemctl_user("restart", "snap.myna.myna.service")
+    _systemctl_user("daemon-reload", check=False)
+    _systemctl_user("restart", "snap.myna.myna.service", check=False)
 
 
 def _cmd_out(cmd: list[str], timeout_s: float = 3.0) -> str:
@@ -425,6 +461,10 @@ def collect_diagnostics(daemon_status: dict[str, Any] | None = None) -> str:
             ]
         )
     if daemon_status:
-        safe = {k: v for k, v in daemon_status.items() if "key" not in k.lower() or k.endswith("_configured")}
+        safe = {
+            k: v
+            for k, v in daemon_status.items()
+            if "key" not in k.lower() or k.endswith("_configured")
+        }
         lines.extend(["", "[Live Daemon Status]", json.dumps(safe, indent=2)])
     return "\n".join(lines)
